@@ -8,7 +8,7 @@ use crate::database::Database;
 use crate::keyprovider::KeyProvider;
 use crate::reuse::{Manifest, RunMode, Shape};
 use crate::terminal::ColorChoice;
-use crate::valueprovider::{Columns, ValueProvider};
+use crate::valueprovider::ValueProvider;
 use crate::vectorfilter::{FilterField, VectorFilter};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
@@ -644,7 +644,8 @@ fn validate_scan_index_ids(scans: &[Scan]) -> Result<()> {
 /// Running at startup also means a misconfigured predicate stops the run before
 /// a container is started, rather than after a ground-truth sweep over a
 /// million rows.
-fn collect_vector_filter_fields(scans: &[Scan], columns: &Columns) -> Result<Vec<FilterField>> {
+fn collect_vector_filter_fields(scans: &[Scan], vp: &ValueProvider) -> Result<Vec<FilterField>> {
+	let columns = vp.columns();
 	let mut fields: Vec<FilterField> = Vec::new();
 	for scan in scans {
 		let Some(vq) = scan.vector_query.as_ref() else {
@@ -658,7 +659,7 @@ fn collect_vector_filter_fields(scans: &[Scan], columns: &Columns) -> Result<Vec
 			);
 		}
 		for (i, filter) in vq.filters.iter().enumerate() {
-			filter.validate(columns).map_err(|e| anyhow::anyhow!("scan `{}`: {e}", scan.name))?;
+			filter.validate(vp).map_err(|e| anyhow::anyhow!("scan `{}`: {e}", scan.name))?;
 			// A duplicate name makes two legs indistinguishable in the results
 			// table, which is the one place the difference between them has to
 			// be legible.
@@ -672,22 +673,24 @@ fn collect_vector_filter_fields(scans: &[Scan], columns: &Columns) -> Result<Vec
 			}
 			// A full-text match reads the column through a full-text index the scan builds, so
 			// the column is not mirrored beside the vector.
-			if filter.op == crate::vectorfilter::FilterOp::Matches {
-				continue;
-			}
-			let Some(kind) = filter.field_kind(columns) else {
-				// `validate` above accepts only the types `field_kind` maps.
-				bail!(
-					"scan `{}`: vector filter `{}` has no usable column kind",
-					scan.name,
-					filter.name
-				);
-			};
-			if !fields.iter().any(|f| f.name == filter.field) {
-				fields.push(FilterField {
-					name: filter.field.clone(),
-					kind,
-				});
+			for comparison in filter.comparisons() {
+				if comparison.op == crate::vectorfilter::FilterOp::Matches {
+					continue;
+				}
+				let Some(kind) = comparison.field_kind(&columns) else {
+					// `validate` above accepts only the types `field_kind` maps.
+					bail!(
+						"scan `{}`: vector filter `{}` has no usable column kind",
+						scan.name,
+						filter.name
+					);
+				};
+				if !fields.iter().any(|f| f.name == comparison.field) {
+					fields.push(FilterField {
+						name: comparison.field.clone(),
+						kind,
+					});
+				}
 			}
 		}
 	}
@@ -1291,7 +1294,7 @@ fn run(args: Args) -> Result<()> {
 		// Engines that mirror filter columns into a separate vector-index
 		// payload need the whole set before any row is written, which is before
 		// a scan is ever looked at.
-		benchmark.set_vector_filter_fields(collect_vector_filter_fields(&scans, &vp.columns())?);
+		benchmark.set_vector_filter_fields(collect_vector_filter_fields(&scans, &vp)?);
 	}
 	// A vector file too short for the run would otherwise fail after the load,
 	// or never, on a load-only run, so it is checked before anything starts.
@@ -1522,8 +1525,7 @@ mod test {
 		);
 		let scans = expand_scan_specs(serde_json::from_str(&json)?)?;
 		validate_scan_index_ids(&scans)?;
-		let columns = ValueProvider::new(FILTER_TEMPLATE)?.columns();
-		collect_vector_filter_fields(&scans, &columns)
+		collect_vector_filter_fields(&scans, &ValueProvider::new(FILTER_TEMPLATE)?)
 	}
 
 	#[test]
@@ -1556,8 +1558,8 @@ mod test {
 		   "vector_query": { "field": "e", "top_k": 10, "distance": "cosine",
 		   "index_strategy": { "kind": "bruteforce" }, "filter_index": true } }]"#;
 		let scans = expand_scan_specs(serde_json::from_str(json).unwrap()).unwrap();
-		let columns = ValueProvider::new(FILTER_TEMPLATE).unwrap().columns();
-		let err = collect_vector_filter_fields(&scans, &columns).unwrap_err().to_string();
+		let vp = ValueProvider::new(FILTER_TEMPLATE).unwrap();
+		let err = collect_vector_filter_fields(&scans, &vp).unwrap_err().to_string();
 		assert!(err.contains("filter_index") && err.contains("no `filters`"), "{err}");
 	}
 

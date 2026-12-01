@@ -1,0 +1,187 @@
+# Filtered vector search with compound predicates and datetime / decimal
+# columns (#313).
+#
+# `config/vector-filtered.toml` restricts each KNN query by one comparison, to
+# set selectivity precisely. Applications combine them: "published, and either
+# recent or cheap". This config asks that question, with predicates built from
+# `and`, `or` and `not` over comparisons, nested to any depth, and with
+# comparisons on datetime and decimal columns.
+#
+# A compound is a filter with one of `and = [...]`, `or = [...]` or
+# `not = {...}` in place of `field` / `op` / `value`. Its children are
+# predicates of the same shape, without a `name`. Every engine is sent the
+# predicate fully parenthesised, so no engine's operator precedence decides
+# which rows it selects.
+#
+# Datetime and decimal values name their type, so each engine is sent its own
+# literal for them rather than a string it would compare as a string:
+#
+#   value = { datetime = "2020-01-01T00:00:00Z" }   # RFC 3339, with an offset,
+#                                                   # whole seconds
+#   value = 2020-01-01T00:00:00Z                    # the same, as a TOML datetime
+#   value = { decimal = "12.5" }                    # quoted: a TOML number is an
+#                                                   # f64 first
+#
+# A decimal filter needs a `decimal` or `decimal_enum` column, and values of at
+# most 15 significant digits and 10 after the point. Past that, a Redis NUMERIC
+# attribute (an f64) or a PostgreSQL `NUMERIC(38, 10)` column no longer holds
+# the value exactly, and the engine would select different rows than the
+# answer key. Such filters are refused when the config loads.
+#
+# The bruteforce legs are the check that every engine selects the rows the
+# harness does: an exact search over the matching rows reads recall 1.000 only
+# if the engine's matching rows are the harness's. Selectivity is measured, as
+# in `config/vector-filtered.toml`; the `~N%` names are intentions.
+#
+# Engines covered end-to-end: SurrealDB 3.x and 4.x, PostgreSQL (pgvector) and
+# Redis Stack.
+
+# Corpus seed. The ground-truth cache keys on it.
+seed = 20261201
+
+[value]
+number = "int:1..5000"
+status = "string_enum:draft,published,archived"
+# The template is read in lower case, so these labels are stored, and must be
+# filtered on, as `london`, `paris`, ...
+city = "string_enum:London,Paris,Berlin,Tokyo,New York"
+active = "bool"
+# Uniform whole seconds from 1970 to the end of 2030.
+created_at = "datetime"
+# Uniform in [0, 1000000) at four decimal places.
+price = "decimal"
+rate = "decimal_enum:0.5,1.25,2.75,-3"
+embedding = "vector:128:clustered:50"
+
+# ============================================================================
+# One filter ladder, shared by every run:
+#
+#   recent~18%   created_at since 2020-01-01
+#   window~6%    created_at in [2000-01-01, 2003-07-01): an `and` over one column
+#   cheap~10%    price below 100000
+#   rate~50%     rate in {0.5, 1.25}
+#   and~3%       published and number <= 500
+#   or~47%       archived, or in london
+#   not~67%      not published
+#   nested~21%   (draft or active) and not number <= 2500 and before 2010
+# ============================================================================
+
+[[scans]]
+id = "vector_knn_compound"
+iterations = 200
+clients = 1
+threads = 1
+
+[[scans.runs]]
+name = "bruteforce knn(10)"
+iterations = 50
+
+[scans.runs.vector_query]
+field = "embedding"
+top_k = 10
+distance = "cosine"
+index_strategy = { kind = "bruteforce" }
+holdout = { count = 100, seed = 42 }
+filters = [
+    { name = "recent~18%", field = "created_at", op = "gte", value = 2020-01-01T00:00:00Z },
+    { name = "window~6%", and = [
+        { field = "created_at", op = "gte", value = { datetime = "2000-01-01T00:00:00Z" } },
+        { field = "created_at", op = "lt", value = { datetime = "2003-07-01T00:00:00Z" } },
+    ] },
+    { name = "cheap~10%", field = "price", op = "lt", value = { decimal = "100000" } },
+    { name = "rate~50%", field = "rate", op = "in", value = [{ decimal = "0.5" }, { decimal = "1.25" }] },
+    { name = "and~3%", and = [
+        { field = "status", op = "eq", value = "published" },
+        { field = "number", op = "lte", value = 500 },
+    ] },
+    { name = "or~47%", or = [
+        { field = "status", op = "eq", value = "archived" },
+        { field = "city", op = "eq", value = "london" },
+    ] },
+    { name = "not~67%", not = { field = "status", op = "eq", value = "published" } },
+    { name = "nested~21%", and = [
+        { or = [
+            { field = "status", op = "eq", value = "draft" },
+            { field = "active", op = "eq", value = true },
+        ] },
+        { not = { field = "number", op = "lte", value = 2500 } },
+        { field = "created_at", op = "lt", value = { datetime = "2010-01-01T00:00:00Z" } },
+    ] },
+]
+
+[[scans.runs]]
+name = "hnsw knn(10) m=16 efc=200"
+
+[scans.runs.vector_query]
+field = "embedding"
+top_k = 10
+distance = "cosine"
+index_strategy = { kind = "hnsw", m = 16, ef_construction = 200, ef_search = 64 }
+holdout = { count = 100, seed = 42 }
+filters = [
+    { name = "recent~18%", field = "created_at", op = "gte", value = 2020-01-01T00:00:00Z },
+    { name = "window~6%", and = [
+        { field = "created_at", op = "gte", value = { datetime = "2000-01-01T00:00:00Z" } },
+        { field = "created_at", op = "lt", value = { datetime = "2003-07-01T00:00:00Z" } },
+    ] },
+    { name = "cheap~10%", field = "price", op = "lt", value = { decimal = "100000" } },
+    { name = "rate~50%", field = "rate", op = "in", value = [{ decimal = "0.5" }, { decimal = "1.25" }] },
+    { name = "and~3%", and = [
+        { field = "status", op = "eq", value = "published" },
+        { field = "number", op = "lte", value = 500 },
+    ] },
+    { name = "or~47%", or = [
+        { field = "status", op = "eq", value = "archived" },
+        { field = "city", op = "eq", value = "london" },
+    ] },
+    { name = "not~67%", not = { field = "status", op = "eq", value = "published" } },
+    { name = "nested~21%", and = [
+        { or = [
+            { field = "status", op = "eq", value = "draft" },
+            { field = "active", op = "eq", value = true },
+        ] },
+        { not = { field = "number", op = "lte", value = 2500 } },
+        { field = "created_at", op = "lt", value = { datetime = "2010-01-01T00:00:00Z" } },
+    ] },
+]
+
+# The bruteforce run again with every filter column indexed first, which
+# SurrealDB declares with the column's type (`datetime`, `decimal`, ...) so its
+# KNN pre-filter can use the index.
+[[scans.runs]]
+name = "bruteforce knn(10) · filter index"
+iterations = 50
+
+[scans.runs.vector_query]
+field = "embedding"
+top_k = 10
+distance = "cosine"
+index_strategy = { kind = "bruteforce" }
+holdout = { count = 100, seed = 42 }
+filter_index = true
+filters = [
+    { name = "recent~18%", field = "created_at", op = "gte", value = 2020-01-01T00:00:00Z },
+    { name = "window~6%", and = [
+        { field = "created_at", op = "gte", value = { datetime = "2000-01-01T00:00:00Z" } },
+        { field = "created_at", op = "lt", value = { datetime = "2003-07-01T00:00:00Z" } },
+    ] },
+    { name = "cheap~10%", field = "price", op = "lt", value = { decimal = "100000" } },
+    { name = "rate~50%", field = "rate", op = "in", value = [{ decimal = "0.5" }, { decimal = "1.25" }] },
+    { name = "and~3%", and = [
+        { field = "status", op = "eq", value = "published" },
+        { field = "number", op = "lte", value = 500 },
+    ] },
+    { name = "or~47%", or = [
+        { field = "status", op = "eq", value = "archived" },
+        { field = "city", op = "eq", value = "london" },
+    ] },
+    { name = "not~67%", not = { field = "status", op = "eq", value = "published" } },
+    { name = "nested~21%", and = [
+        { or = [
+            { field = "status", op = "eq", value = "draft" },
+            { field = "active", op = "eq", value = true },
+        ] },
+        { not = { field = "number", op = "lte", value = 2500 } },
+        { field = "created_at", op = "lt", value = { datetime = "2010-01-01T00:00:00Z" } },
+    ] },
+]

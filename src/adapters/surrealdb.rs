@@ -180,6 +180,8 @@ fn surreal_filter_field_sql(column: &str, ty: FilterColumnType) -> String {
 		FilterColumnType::Float => "float",
 		FilterColumnType::String => "string",
 		FilterColumnType::Bool => "bool",
+		FilterColumnType::Datetime => "datetime",
+		FilterColumnType::Decimal => "decimal",
 	};
 	format!("DEFINE FIELD {column} ON TABLE record TYPE {ty}")
 }

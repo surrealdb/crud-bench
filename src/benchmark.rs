@@ -531,7 +531,7 @@ impl Benchmark {
 		C: BenchmarkClient + Send + Sync,
 	{
 		let mut built: Vec<FilterIndex> = Vec::new();
-		for filter in &vq.filters {
+		for filter in vq.filters.iter().flat_map(|f| f.comparisons()) {
 			let full_text = filter.op == FilterOp::Matches;
 			if (!full_text && !vq.filter_index)
 				|| built.iter().any(|b| b.column == filter.field && b.full_text == full_text)
@@ -540,7 +540,7 @@ impl Benchmark {
 			}
 			let Some(ty) = filter.column_type(columns) else {
 				// `validate` accepts only the types `column_type` maps.
-				bail!("vector filter `{}` has no usable column type", filter.name);
+				bail!("vector filter column `{}` has no usable type", filter.field);
 			};
 			let name = if full_text {
 				format!("{}_fulltext", filter_index_name(scan_id, &filter.field))
@@ -847,7 +847,7 @@ impl Benchmark {
 				// baseline included — runs against the same schema. Not built
 				// when the legs will not run.
 				let filter_indexes = if (vq.filter_index
-					|| vq.filters.iter().any(|f| f.op == FilterOp::Matches))
+					|| vq.filters.iter().any(|f| f.uses_full_text()))
 					&& (!vq.index_strategy.requires_index() || vec_index_build.is_some())
 				{
 					self.build_filter_indexes(&clients[0], &id, &vq, &vp.columns()).await?
