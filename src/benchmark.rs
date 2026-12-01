@@ -431,13 +431,20 @@ impl Benchmark {
 		let ceiling = (self.samples / VECTOR_WARMUP_ROWS_PER_QUERY).max(VECTOR_WARMUP_MIN_QUERIES);
 		// Set when a client stopped on a limit rather than on a settled rate.
 		let mut truncated = false;
+		// Set when every warm-up query a client sent failed, so there was no
+		// rate to settle.
+		let mut all_failed = false;
 		for client in clients.iter() {
 			// Recent window durations, oldest first, capped at the span. The
 			// plateau test compares against the far end of this, not the near
 			// one.
 			let mut recent: VecDeque<Duration> =
 				VecDeque::with_capacity(VECTOR_WARMUP_PLATEAU_SPAN);
+			// Queries sent, answered or not. The ceiling bounds this, so an
+			// index that fails every query stops at the ceiling rather than
+			// spending the whole time budget.
 			let mut q = 0u32;
+			let mut answered_total = 0u32;
 			let mut plateaued = false;
 			while started.elapsed() <= self.vector_warmup_budget && q < ceiling {
 				// Time a whole window rather than single queries: while an index
@@ -445,9 +452,20 @@ impl Benchmark {
 				// Comparing windows detects that transition, where comparing
 				// single queries to the fastest so far does not — a uniformly
 				// slow cold index looks perfectly steady.
-				let window = Instant::now();
+				//
+				// A window is `VECTOR_WARMUP_WINDOW` *answered* queries, timed
+				// by those queries alone. A failed query is often far faster
+				// than an answer, so counting it would make a window of mostly
+				// failures look quick and could call a cold index settled.
+				let mut window = Duration::ZERO;
+				let mut answered = 0u32;
 				let mut budget_spent = false;
-				for _ in 0..VECTOR_WARMUP_WINDOW {
+				// The ceiling is checked between windows, so a window that has
+				// started finishes, as it always has. Only one that keeps
+				// failing is cut off, a window's worth of queries past it.
+				while answered < VECTOR_WARMUP_WINDOW
+					&& q < ceiling.saturating_add(VECTOR_WARMUP_WINDOW)
+				{
 					// Bound each query by what is left of the budget. The loop
 					// condition above only runs between windows, so without
 					// this a single stalled call ignores
@@ -459,6 +477,7 @@ impl Benchmark {
 						budget_spent = true;
 						break;
 					}
+					let sent = Instant::now();
 					match timeout(left, client.scan_vector(scan, query_set.pick(q), kp, ctx)).await
 					{
 						// A query the engine accepted and failed is counted in
@@ -474,14 +493,19 @@ impl Benchmark {
 							budget_spent = true;
 							break;
 						}
-						Ok(Ok(_)) => {}
+						Ok(Ok(_)) => {
+							window += sent.elapsed();
+							answered += 1;
+						}
 					}
 					q += 1;
 				}
-				if budget_spent {
+				answered_total += answered;
+				// Stopped on the budget or the ceiling with a window part full:
+				// too little evidence to compare.
+				if budget_spent || answered < VECTOR_WARMUP_WINDOW {
 					break;
 				}
-				let window = window.elapsed();
 				// Stop once a window is no real improvement on the one a whole
 				// span back. An index that was already warm trips this as soon
 				// as the span fills, so a later sweep leg pays the span and no
@@ -496,12 +520,23 @@ impl Benchmark {
 				}
 				recent.push_back(window);
 			}
-			if !plateaued {
+			if q > 0 && answered_total == 0 {
+				all_failed = true;
+			} else if !plateaued {
 				truncated = true;
 			}
 		}
 		let waited = started.elapsed();
-		if truncated {
+		if all_failed {
+			// Not a cold index but a failing one: there was no latency to
+			// settle, and the timed leg reports the failure rate.
+			self.bench_ui.println_muted(&format!(
+				"Warm-up stopped after {}: every warm-up query on at least one client failed, so \
+				 there was no latency to settle. The next leg reports the share of its queries \
+				 that fail.",
+				format_duration(waited)
+			));
+		} else if truncated {
 			// A truncated warm-up leaves the index cold, and a cold index is
 			// both slower and — because it answers by a different path — more
 			// accurate. Reporting that silently is how this went unnoticed for
@@ -3018,6 +3053,7 @@ mod test {
 		every: u32,
 		how: Failure,
 		calls: AtomicU32,
+		answered: AtomicU32,
 	}
 
 	impl Flaky {
@@ -3026,6 +3062,7 @@ mod test {
 				every,
 				how,
 				calls: AtomicU32::new(0),
+				answered: AtomicU32::new(0),
 			})
 		}
 	}
@@ -3064,6 +3101,7 @@ mod test {
 		) -> Result<Vec<KnnKey>> {
 			let n = self.calls.fetch_add(1, Ordering::Relaxed);
 			if self.every == 0 || !n.is_multiple_of(self.every) {
+				self.answered.fetch_add(1, Ordering::Relaxed);
 				return Ok(Vec::new());
 			}
 			match self.how {
@@ -3183,5 +3221,52 @@ mod test {
 		let client = Builder::new(Duration::ZERO, Duration::ZERO);
 		let result = run_build(&bench(60), &client, vector_build()).await.unwrap().expect("ran");
 		assert!(result.query_failures().is_none());
+	}
+
+	/// Warm a vector index against `client` with the scan and queries of
+	/// [`vector_scan`], on a one-row corpus so the query ceiling is its floor.
+	async fn warm(client: &Arc<Flaky>) {
+		let BenchmarkOperation::VectorScan(scan, ctx, qs) = vector_scan() else {
+			unreachable!()
+		};
+		let kp = KeyProvider::new(KeyType::Integer, false);
+		bench(60)
+			.warm_vector_index(std::slice::from_ref(client), &scan, &qs, &kp, ctx)
+			.await
+			.expect("warm-up does not fail on failed queries");
+	}
+
+	/// An index that fails every query has no latency to settle. Warm-up stops
+	/// a window past the query ceiling instead of spending the whole time
+	/// budget on it.
+	#[tokio::test]
+	async fn warm_up_on_an_index_that_fails_every_query_stops_at_the_ceiling() {
+		let client = Flaky::new(1, Failure::Query);
+		warm(&client).await;
+		let ceiling = super::VECTOR_WARMUP_MIN_QUERIES + super::VECTOR_WARMUP_WINDOW;
+		assert_eq!(client.calls.load(Ordering::Relaxed), ceiling);
+		assert_eq!(client.answered.load(Ordering::Relaxed), 0);
+	}
+
+	/// Failed queries do not fill a warm-up window. If they did, half of each
+	/// window would be failures, and an index could be called settled on half
+	/// the answers the plateau check is meant to see.
+	#[tokio::test]
+	async fn warm_up_windows_are_made_of_answered_queries() {
+		let client = Flaky::new(2, Failure::Query);
+		warm(&client).await;
+		let answered = client.answered.load(Ordering::Relaxed);
+		let window = super::VECTOR_WARMUP_WINDOW;
+		// The plateau check needs a full span of windows before it can stop
+		// warm-up, plus the window it compares, all of answered queries.
+		let least = window * (VECTOR_WARMUP_PLATEAU_SPAN as u32 + 1);
+		assert!(answered >= least, "stopped after {answered} answered queries, below {least}");
+		// Stopping on a plateau ends on a full window of answers; only the
+		// ceiling can end on a partial one.
+		let calls = client.calls.load(Ordering::Relaxed);
+		assert!(
+			answered.is_multiple_of(window) || calls >= super::VECTOR_WARMUP_MIN_QUERIES,
+			"{answered} answered of {calls} sent"
+		);
 	}
 }
