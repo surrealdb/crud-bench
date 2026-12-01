@@ -14,6 +14,7 @@ use arangors::client::ClientExt;
 use arangors::document::Document;
 use arangors::document::options::InsertOptions;
 use arangors::document::options::RemoveOptions;
+use arangors::index::{Index as ArangoIndex, IndexSettings};
 use arangors::{ClientError, Collection, Database, GenericConnection};
 use async_trait::async_trait;
 use http::HeaderMap;
@@ -23,6 +24,9 @@ use std::hint::black_box;
 use std::time::Duration;
 
 pub const DEFAULT: &str = "http://127.0.0.1:8529";
+
+/// ArangoDB `errorNum` for an index handle that names no index.
+const ARANGO_INDEX_NOT_FOUND: u16 = 1212;
 
 pub(crate) fn docker(options: &Benchmark) -> DockerParams {
 	DockerParams {
@@ -289,19 +293,49 @@ impl BenchmarkClient for ArangoDBClient {
 		}
 	}
 
-	async fn build_index(&self, spec: &Index, _name: &str) -> Result<()> {
-		// COUNT-style scans are answered by ArangoDB's collection count with no
-		// DDL required — the speedup lives in the scan query branch below.
-		if spec.index_type.as_deref() == Some("count") {
-			return Ok(());
+	async fn build_index(&self, spec: &Index, name: &str) -> Result<()> {
+		match spec.index_type.as_deref() {
+			// COUNT-style scans are answered by ArangoDB's collection count with
+			// no DDL required — the speedup lives in the scan query branch below.
+			Some("count") => Ok(()),
+			// No shipped config gives a full-text scan an `arangodb` condition,
+			// so both legs of every full-text scan already stop at
+			// `filter_clause`, and an inverted index would cost its build time
+			// and serve no query. Adding one needs AQL conditions first, and
+			// the two legs could not share one: without an inverted index,
+			// `PHRASE` in a plain FILTER is rejected (error 501), and
+			// `ANALYZER(r.words == 'hello', 'text_en')` compares the raw string
+			// and matches nothing (checked on ArangoDB 3.12).
+			Some("fulltext") => bail!(NOT_SUPPORTED_ERROR),
+			Some(other) => bail!("unsupported ArangoDB index type `{other}`"),
+			// Scalar, compound and array-element fields: a persistent index.
+			// `tags.*` becomes `tags[*]`, one index entry per array element.
+			None => {
+				let index = ArangoIndex::builder()
+					.name(name)
+					.fields(ArangoDBDialect::index_fields(spec))
+					.settings(IndexSettings::Persistent {
+						unique: spec.unique.unwrap_or(false),
+						sparse: false,
+						// The server default for an array index: a document
+						// listing a tag twice stores one entry for it.
+						deduplicate: true,
+					})
+					.build();
+				self.database.create_index("record", &index).await?;
+				Ok(())
+			}
 		}
-		bail!(NOT_SUPPORTED_ERROR)
 	}
 
-	async fn drop_index(&self, _name: &str) -> Result<()> {
-		// Symmetric to `build_index`: the only path that returns `Ok` above is
-		// the COUNT no-op, so there's no real index to drop.
-		Ok(())
+	async fn drop_index(&self, name: &str) -> Result<()> {
+		// The index handle `collection/name` resolves by name. The COUNT path
+		// above builds nothing, so a missing index is not an error.
+		match self.database.delete_index(&format!("record/{name}")).await {
+			Ok(_) => Ok(()),
+			Err(ClientError::Arango(e)) if e.error_num() == ARANGO_INDEX_NOT_FOUND => Ok(()),
+			Err(e) => Err(e.into()),
+		}
 	}
 
 	async fn batch_create_u32(
