@@ -1883,7 +1883,7 @@ mod test {
 			let (Some(BenchValue::DateTime(dt)), Some(BenchValue::Decimal(price))) =
 				(r.get_field("created_at"), r.get_field("price"))
 			else {
-				panic!("generated row lacks typed columns: {r:?}");
+				panic!("generated row lacks a datetime `created_at` or a decimal `price`");
 			};
 			// The generated cell, written as a literal, selects exactly itself.
 			let lit = format!(
