@@ -1528,12 +1528,25 @@ fn get_disk_reads(result: &BenchmarkResult) -> String {
 	format!("[{}]", data.join(", "))
 }
 
+/// Scan rows for the latency charts.
+///
+/// A vector leg that failed some queries is labelled with its failure rate:
+/// its latency covers only the queries that were answered, and unlabelled it
+/// would read as a clean leg. One that failed every query recorded no latency
+/// and is left out, rather than drawn as the fastest leg in the report; the
+/// summary table still shows it.
 fn scan_chart_rows(result: &BenchmarkResult) -> Vec<(String, &OperationResult)> {
 	let mut v = Vec::new();
 	for scan in &result.scans {
 		for run in &scan.runs {
-			if let Some(ref r) = run.result {
-				v.push((run.chart_label(scan.name.as_str()), r));
+			if let Some(ref r) = run.result
+				&& r.has_latency()
+			{
+				let mut label = run.chart_label(scan.name.as_str());
+				if let Some(f) = r.query_failures().filter(|f| f.failed > 0) {
+					label = format!("{label} ({} failed)", f.rate_display());
+				}
+				v.push((label, r));
 			}
 		}
 	}

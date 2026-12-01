@@ -935,7 +935,7 @@ impl OperationResult {
 	/// Whether the latency figures describe anything. A vector scan whose
 	/// every query failed recorded no latency, and its zeros would read as an
 	/// impossibly fast leg.
-	fn has_latency(&self) -> bool {
+	pub(crate) fn has_latency(&self) -> bool {
 		!self.query_failures.is_some_and(|f| f.all_failed())
 	}
 
@@ -1219,6 +1219,24 @@ impl OperationResult {
 		self.ops
 	}
 
+	/// Samples attempted: those recorded plus, for a vector scan, the queries
+	/// that failed.
+	pub(crate) fn attempted(&self) -> u32 {
+		self.query_failures.map_or(self.samples, |f| f.attempted)
+	}
+
+	/// Samples attempted per second. Equal to [`Self::ops`] unless queries
+	/// failed; this is what sizes a measured window, because a window claims a
+	/// sample for every query it starts, answered or not.
+	pub(crate) fn attempted_ops(&self) -> f64 {
+		let secs = self.elapsed.as_secs_f64();
+		if secs > 0.0 {
+			self.attempted() as f64 / secs
+		} else {
+			self.ops
+		}
+	}
+
 	/// Get the mean duration
 	pub(crate) fn mean(&self) -> f64 {
 		self.mean
@@ -1410,5 +1428,23 @@ mod tests {
 		assert!((json["query_failures"]["rate"].as_f64().unwrap() - 0.3).abs() < 1e-12);
 		let other = OperationResult::new(OperationMetric::new(None), Histogram::new(3).unwrap());
 		assert!(serde_json::to_value(other).unwrap().get("query_failures").is_none());
+	}
+
+	/// A timed window is sized on attempts, because it claims a sample for every
+	/// query it starts: sized on answers, a leg failing half its queries would
+	/// close its window early.
+	#[tokio::test]
+	async fn attempts_count_failed_queries_and_answers_do_not() {
+		let res = vector_result(30, 10);
+		assert_eq!((res.samples(), res.attempted()), (10, 40));
+		assert!((res.attempted_ops() / res.ops() - 4.0).abs() < 1e-9);
+		let clean = vector_result(0, 10);
+		assert_eq!(clean.attempted(), 10);
+		assert!((clean.attempted_ops() - clean.ops()).abs() < 1e-9);
+		// Every query failed: no answers, but attempts to size a window on.
+		let all = vector_result(10, 0);
+		assert_eq!(all.ops(), 0.0);
+		assert!(all.attempted_ops() > 0.0);
+		assert!(!all.has_latency());
 	}
 }

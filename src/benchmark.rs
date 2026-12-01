@@ -29,7 +29,7 @@ use clap::ValueEnum;
 use futures::future::try_join_all;
 use hdrhistogram::Histogram;
 use indicatif::ProgressBar;
-use log::{debug, info, warn};
+use log::{debug, info};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
@@ -111,9 +111,10 @@ impl Iterations {
 	fn reported(&self, runs: &[ScanRun]) -> u32 {
 		match self {
 			Self::Fixed(n) => *n,
+			// Attempts, not answers: a leg that failed queries still ran them.
 			Self::Timed(_) => runs
 				.iter()
-				.filter_map(|r| r.result.as_ref().map(OperationResult::samples))
+				.filter_map(|r| r.result.as_ref().map(OperationResult::attempted))
 				.max()
 				.unwrap_or(0),
 		}
@@ -191,6 +192,8 @@ struct WorkerOutcome {
 	recall: RecallTally,
 	/// Vector queries the engine accepted and failed to answer.
 	failed: u32,
+	/// What the engine said about the first of them.
+	first_failure: Option<String>,
 	/// When an index build's own call returned; set by builds only.
 	build_returned: Option<Duration>,
 }
@@ -1675,9 +1678,12 @@ impl Benchmark {
 				return Ok(None);
 			};
 			// The measured window starts no more samples than the warm-up's
-			// throughput says it can finish.
+			// throughput says it can finish. Failed queries are samples the
+			// window claims too, so the budget counts them: sized on answered
+			// queries alone, a leg failing half its queries would close its
+			// window at three quarters of its length.
 			iterations = Iterations::Timed(Window {
-				max: window.budget(warmed.ops()),
+				max: window.budget(warmed.attempted_ops()),
 				..window
 			});
 		}
@@ -1823,16 +1829,18 @@ impl Benchmark {
 		let mut global_histogram = Histogram::new(3)?;
 		let mut global_recall = RecallTally::default();
 		let mut global_failed: u32 = 0;
+		let mut global_first_failure: Option<String> = None;
 		let mut global_build_returned: Option<Duration> = None;
 		let mut timed_out = false;
 		loop {
 			tokio::select! {
 				result = tasks.join_next() => {
 					match result {
-						Some(Ok(Ok(Some(WorkerOutcome { histogram, recall, failed, build_returned })))) => {
+						Some(Ok(Ok(Some(WorkerOutcome { histogram, recall, failed, first_failure, build_returned })))) => {
 							global_histogram.add(histogram)?;
 							global_recall.merge(recall);
 							global_failed += failed;
+							global_first_failure = global_first_failure.or(first_failure);
 							// Only a build sets this, as one sample on one worker, so
 							// taking the larger just picks the one that exists.
 							global_build_returned = global_build_returned.max(build_returned);
@@ -1910,10 +1918,11 @@ impl Benchmark {
 				self.bench_ui.println_took_scan(scan_context_slug(*ctx), None, &took);
 				if let Some(f) = result.query_failures().filter(|f| f.failed > 0) {
 					self.bench_ui.println_muted(&format!(
-						"  {} of {} queries failed ({}); latency and recall cover the rest",
+						"  {} of {} queries failed ({}); latency and recall cover the rest. First: {}",
 						f.failed,
 						f.attempted,
-						f.rate_display()
+						f.rate_display(),
+						global_first_failure.as_deref().unwrap_or("-")
 					));
 				}
 			}
@@ -2001,6 +2010,7 @@ impl Benchmark {
 		// histogram and the recall tally, so both describe the queries that
 		// succeeded and this says how many did not.
 		let mut failed: u32 = 0;
+		let mut first_failure: Option<String> = None;
 		// When an index build's own call returned, measured from the start of
 		// the timed build. The build is timed until the index is queryable, so
 		// this is the only place the split survives. Set by build operations
@@ -2153,14 +2163,10 @@ impl Benchmark {
 			// score. Counted once completions are, so a ramping window still
 			// admits the next sample.
 			if let Some(e) = failure {
-				// The first message per worker says what went wrong; after
-				// that the count is what matters, and at a 10% failure rate
-				// one line per query would bury the run's output.
-				if failed == 0 {
-					warn!(
-						"{operation}: {e:#} (further failures on this worker are counted, not logged)"
-					);
-				}
+				// The first message says what went wrong; after that the
+				// count is what matters, and at a 10% failure rate one line
+				// per query would bury the run's output.
+				first_failure.get_or_insert_with(|| format!("{e:#}"));
 				failed += 1;
 				continue;
 			}
@@ -2180,6 +2186,7 @@ impl Benchmark {
 			histogram,
 			recall: tally,
 			failed,
+			first_failure,
 			build_returned,
 		})
 	}

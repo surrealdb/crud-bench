@@ -1428,7 +1428,14 @@
         if (r.id !== baseline) {
           const bv = brEntry?.op ? getMetric(brEntry.op, metric) : null;
           const tdd = document.createElement("td");
-          if (bv == null || !Number.isFinite(bv) || bv === 0) {
+          if (metric === "failure_rate" && bv != null && Number.isFinite(bv)) {
+            // Already a percentage, and the baseline that matters most is a
+            // clean 0%: a difference in points, where a ratio would divide by
+            // zero and a percent of a percent would misread.
+            const pp = v - bv;
+            tdd.textContent = (pp >= 0 ? "+" : "") + pp.toFixed(2) + " pp";
+            if (pp !== 0) tdd.className = pp < 0 ? "delta-pos" : "delta-neg";
+          } else if (bv == null || !Number.isFinite(bv) || bv === 0) {
             tdd.textContent = "-";
           } else {
             const pct = ((v - bv) / Math.abs(bv)) * 100;
