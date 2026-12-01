@@ -257,3 +257,37 @@ filters = [
     { name = "sel~50%", field = "number", op = "lte", value = 2500 },
     { name = "tag~33%", field = "status", op = "eq", value = "published" },
 ]
+
+# ----------------------------------------------------------------------------
+# HNSW once more, with pgvector's iterative index scans on
+# (`hnsw.iterative_scan`, pgvector 0.8 and later). By default pgvector
+# post-filters: it reads the first `ef_search` candidates from the index and
+# discards those that do not match, so recall falls as the predicate narrows.
+# An iterative scan keeps reading the index until enough rows pass the filter,
+# bounded by `hnsw.max_scan_tuples` (pgvector's default, 20000, when
+# `max_scan_tuples` is left out). `relaxed_order` may return the top k slightly
+# out of distance order, which recall does not count against it;
+# `strict_order` does not.
+#
+# This is a tuned configuration, not pgvector's default, so it runs beside the
+# default HNSW run above rather than replacing it, and every leg label names it.
+# Engines with no such setting skip it (`-`) rather than run their default under
+# its name.
+# ----------------------------------------------------------------------------
+
+[[scans.runs]]
+name = "hnsw knn(10) m=16 efc=200 · iterative scan"
+
+[scans.runs.vector_query]
+field = "embedding"
+top_k = 10
+distance = "cosine"
+index_strategy = { kind = "hnsw", m = 16, ef_construction = 200, ef_search = [16, 64, 128, 256] }
+holdout = { count = 200, seed = 42 }
+iterative_scan = { mode = "relaxed_order" }
+filters = [
+    { name = "sel~1%", field = "number", op = "lte", value = 50 },
+    { name = "sel~10%", field = "number", op = "lte", value = 500 },
+    { name = "sel~50%", field = "number", op = "lte", value = 2500 },
+    { name = "tag~33%", field = "status", op = "eq", value = "published" },
+]
