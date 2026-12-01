@@ -237,7 +237,7 @@ pub(crate) struct ScanResult {
 }
 
 /// Column titles for the ASCII summary table ([`BenchmarkResult`]'s [`Display`] impl).
-const HEADERS: [&str; 14] = [
+const HEADERS: [&str; 15] = [
 	"Test",
 	"Total time",
 	"Mean",
@@ -246,6 +246,7 @@ const HEADERS: [&str; 14] = [
 	"95th",
 	"Min",
 	"Recall",
+	"Failed",
 	"Filter",
 	"OPS",
 	"CPU",
@@ -255,7 +256,7 @@ const HEADERS: [&str; 14] = [
 ];
 
 /// Extended columns for CSV export (extra quantiles + load averages).
-const CSV_HEADERS: [&str; 27] = [
+const CSV_HEADERS: [&str; 29] = [
 	"Test",
 	"Total time",
 	"Mean",
@@ -271,6 +272,8 @@ const CSV_HEADERS: [&str; 27] = [
 	"Recall_mean",
 	"Recall_p5",
 	"Recall_min",
+	"Failed_queries",
+	"Failure_rate",
 	"Filter_selectivity",
 	"OPS",
 	"CPU_avg",
@@ -286,9 +289,9 @@ const CSV_HEADERS: [&str; 27] = [
 ];
 
 /// Placeholder cells when a phase was skipped or unsupported.
-const SKIP: [&str; 13] = ["-"; 13];
+const SKIP: [&str; 14] = ["-"; 14];
 /// Placeholder row for wide CSV rows.
-const CSV_SKIP: [&str; 26] = ["-"; 26];
+const CSV_SKIP: [&str; 28] = ["-"; 28];
 
 /// ASCII summary table matching [`HEADERS`] (used by CLI stdout).
 impl Display for BenchmarkResult {
@@ -321,7 +324,7 @@ impl Display for BenchmarkResult {
 			for run in scan.runs.iter().filter(|r| !r.indexed) {
 				let label = scan_run_row_label(&scan.id, &scan.name, scan, run);
 				if let Some(res) = &run.result {
-					table.add_row(res.output(label));
+					table.add_row(res.output_cells(label));
 				} else {
 					let mut cells = vec![label];
 					cells.extend(SKIP.iter().map(|s| s.to_string()));
@@ -341,7 +344,7 @@ impl Display for BenchmarkResult {
 			for run in scan.runs.iter().filter(|r| r.indexed) {
 				let label = scan_run_row_label(&scan.id, &scan.name, scan, run);
 				if let Some(res) = &run.result {
-					table.add_row(res.output(label));
+					table.add_row(res.output_cells(label));
 				} else {
 					let mut cells = vec![label];
 					cells.extend(SKIP.iter().map(|s| s.to_string()));
@@ -369,18 +372,13 @@ impl Display for BenchmarkResult {
 				table.add_row(cells);
 			}
 		}
-		// Right align the `CPU` column
-		let column = table.column_mut(8).expect("The table needs at least 9 columns");
-		column.set_cell_alignment(CellAlignment::Right);
-		// Right align the `Memory` column
-		let column = table.column_mut(9).expect("The table needs at least 10 columns");
-		column.set_cell_alignment(CellAlignment::Right);
-		// Right align the `Reads` column
-		let column = table.column_mut(10).expect("The table needs at least 11 columns");
-		column.set_cell_alignment(CellAlignment::Right);
-		// Right align the `Writes` column
-		let column = table.column_mut(11).expect("The table needs at least 12 columns");
-		column.set_cell_alignment(CellAlignment::Right);
+		// Right align the resource columns, found by name so a new column
+		// cannot shift the alignment onto its neighbour
+		for name in ["CPU", "Memory", "Reads", "Writes"] {
+			let index = HEADERS.iter().position(|h| *h == name).expect("a header the table has");
+			let column = table.column_mut(index).expect("a column for every header");
+			column.set_cell_alignment(CellAlignment::Right);
+		}
 		// Output the formatted table
 		write!(f, "{table}")
 	}
@@ -755,6 +753,51 @@ impl OperationMetric {
 	}
 }
 
+/// How many of a vector scan's queries the engine accepted and then failed to
+/// answer.
+///
+/// Latency and recall are both taken over the queries that succeeded, so this
+/// is the third number needed to read them: an index that answers 90% of its
+/// queries at high recall has not scored that recall on the other 10%.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub(crate) struct QueryFailures {
+	/// Queries that failed.
+	pub(crate) failed: u32,
+	/// Queries attempted: those that failed plus those that succeeded.
+	pub(crate) attempted: u32,
+	/// `failed / attempted`, or 0 for a leg that attempted nothing.
+	pub(crate) rate: f64,
+}
+
+impl QueryFailures {
+	/// Figures for a leg in which `failed` queries failed and `succeeded`
+	/// queries were answered.
+	pub(crate) fn new(failed: u32, succeeded: u64) -> Self {
+		let attempted = (succeeded as u32).saturating_add(failed);
+		let rate = if attempted == 0 {
+			0.0
+		} else {
+			failed as f64 / attempted as f64
+		};
+		Self {
+			failed,
+			attempted,
+			rate,
+		}
+	}
+
+	/// Whether every query attempted failed, leaving no latency to report.
+	fn all_failed(&self) -> bool {
+		self.attempted > 0 && self.failed == self.attempted
+	}
+
+	/// The rate as a percentage. Two decimals, so one failure in ten thousand
+	/// still reads as non-zero.
+	pub(crate) fn rate_display(&self) -> String {
+		format!("{:.2}%", self.rate * 100.0)
+	}
+}
+
 #[derive(Serialize)]
 /// Histogram-backed latency stats plus resource usage for one benchmark phase.
 pub(crate) struct OperationResult {
@@ -778,7 +821,8 @@ pub(crate) struct OperationResult {
 	q01: u64,
 	/// Inter-quartile range (`q75 - q25`).
 	iqr: u64,
-	/// Throughput: `samples / elapsed_seconds`.
+	/// Throughput: `samples / elapsed_seconds`. For a vector scan with failed
+	/// queries, that is answered queries per second.
 	ops: f64,
 	/// Wall-clock duration of the whole phase.
 	elapsed: Duration,
@@ -789,6 +833,11 @@ pub(crate) struct OperationResult {
 	/// without a corpus seed (no reproducible corpus, so no answer key).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub(crate) recall: Option<RecallSummary>,
+	/// Queries a vector scan's engine accepted and failed to answer. `None`
+	/// for every non-vector operation; a vector scan always sets it, and a
+	/// zero there means none failed.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(crate) query_failures: Option<QueryFailures>,
 	/// Share of the corpus this leg's KNN filter admitted, measured while the
 	/// answer key was computed. `None` for every unfiltered leg.
 	///
@@ -854,6 +903,71 @@ impl OperationResult {
 	pub(crate) fn with_recall(mut self, recall: Option<RecallSummary>) -> Self {
 		self.recall = recall;
 		self
+	}
+
+	/// Attach the failed-query count of a vector scan.
+	pub(crate) fn with_query_failures(mut self, failures: Option<QueryFailures>) -> Self {
+		self.query_failures = failures;
+		self
+	}
+
+	/// The failed-query count, if this is a vector scan.
+	pub(crate) fn query_failures(&self) -> Option<QueryFailures> {
+		self.query_failures
+	}
+
+	/// Failure cell for the summary table: the rate with the counts behind it,
+	/// or `-` for anything that is not a vector scan.
+	///
+	/// A leg that fails some queries still has a latency and a recall, so it
+	/// renders as a full row with this cell set. That is what tells it apart
+	/// from a skipped leg, which is `-` throughout.
+	fn failure_display(&self) -> String {
+		match self.query_failures {
+			Some(f) if f.failed > 0 => {
+				format!("{} ({}/{})", f.rate_display(), f.failed, f.attempted)
+			}
+			Some(f) => f.rate_display(),
+			None => "-".to_string(),
+		}
+	}
+
+	/// Whether the latency figures describe anything. A vector scan whose
+	/// every query failed recorded no latency, and its zeros would read as an
+	/// impossibly fast leg.
+	fn has_latency(&self) -> bool {
+		!self.query_failures.is_some_and(|f| f.all_failed())
+	}
+
+	/// A latency cell in milliseconds, or `-` where [`Self::has_latency`] is false.
+	fn ms(&self, micros: f64) -> String {
+		if self.has_latency() {
+			format!("{:.2} ms", micros / 1000.0)
+		} else {
+			"-".to_string()
+		}
+	}
+
+	/// [`Self::output`] as table cells, with the failure cell in red when any
+	/// query failed so a partly failing leg stands out from a clean one.
+	pub(crate) fn output_cells<S>(&self, name: S) -> Vec<Cell>
+	where
+		S: ToString,
+	{
+		let failed = self.query_failures.is_some_and(|f| f.failed > 0);
+		let column = HEADERS.iter().position(|h| *h == "Failed");
+		self.output(name)
+			.into_iter()
+			.enumerate()
+			.map(|(i, text)| {
+				let cell = Cell::new(text);
+				if failed && Some(i) == column {
+					cell.fg(Color::Red).add_attribute(Attribute::Bold)
+				} else {
+					cell
+				}
+			})
+			.collect()
 	}
 
 	/// Attach the measured selectivity of a filtered vector leg.
@@ -961,6 +1075,8 @@ impl OperationResult {
 			samples,
 			// Set by `with_recall` for vector scans only.
 			recall: None,
+			// Set by `with_query_failures` for vector scans only.
+			query_failures: None,
 			// Set by `with_filter_selectivity` for filtered vector legs only.
 			filter_selectivity: None,
 			// Set by `with_build_returned` for index builds only.
@@ -1014,12 +1130,13 @@ impl OperationResult {
 		vec![
 			name.to_string(),
 			format_duration(self.elapsed),
-			format!("{:.2} ms", self.mean / 1000.0),
-			format!("{:.2} ms", self.max as f64 / 1000.0),
-			format!("{:.2} ms", self.q99 as f64 / 1000.0),
-			format!("{:.2} ms", self.q95 as f64 / 1000.0),
-			format!("{:.2} ms", self.min as f64 / 1000.0),
+			self.ms(self.mean),
+			self.ms(self.max as f64),
+			self.ms(self.q99 as f64),
+			self.ms(self.q95 as f64),
+			self.ms(self.min as f64),
 			self.recall_display(),
+			self.failure_display(),
 			self.selectivity_display(),
 			format!("{:.2}", self.ops),
 			cpu_display,
@@ -1064,19 +1181,21 @@ impl OperationResult {
 		vec![
 			name.to_string(),
 			format_duration(self.elapsed),
-			format!("{:.2} ms", self.mean / 1000.0),
-			format!("{:.2} ms", self.max as f64 / 1000.0),
-			format!("{:.2} ms", self.q99 as f64 / 1000.0),
-			format!("{:.2} ms", self.q95 as f64 / 1000.0),
-			format!("{:.2} ms", self.q75 as f64 / 1000.0),
-			format!("{:.2} ms", self.q50 as f64 / 1000.0),
-			format!("{:.2} ms", self.q25 as f64 / 1000.0),
-			format!("{:.2} ms", self.q01 as f64 / 1000.0),
-			format!("{:.2} ms", self.min as f64 / 1000.0),
-			format!("{:.2} ms", self.iqr as f64 / 1000.0),
+			self.ms(self.mean),
+			self.ms(self.max as f64),
+			self.ms(self.q99 as f64),
+			self.ms(self.q95 as f64),
+			self.ms(self.q75 as f64),
+			self.ms(self.q50 as f64),
+			self.ms(self.q25 as f64),
+			self.ms(self.q01 as f64),
+			self.ms(self.min as f64),
+			self.ms(self.iqr as f64),
 			self.recall.map_or_else(|| "-".to_string(), |r| format!("{:.4}", r.mean)),
 			self.recall.map_or_else(|| "-".to_string(), |r| format!("{:.4}", r.p5)),
 			self.recall.map_or_else(|| "-".to_string(), |r| format!("{:.4}", r.min)),
+			self.query_failures.map_or_else(|| "-".to_string(), |f| f.failed.to_string()),
+			self.query_failures.map_or_else(|| "-".to_string(), |f| format!("{:.6}", f.rate)),
 			self.filter_selectivity.map_or_else(|| "-".to_string(), |s| format!("{s:.6}")),
 			format!("{:.2}", self.ops),
 			format!("{:.2}", cpu_avg),
@@ -1184,5 +1303,112 @@ mod tests {
 		assert!(tree.memory > 0 && alone.memory > 0);
 		// A process that has exited is reported as gone
 		assert!(sample_process(&mut system, child_pid, false, refresh_kind).is_none());
+	}
+
+	/// A vector scan result with `failed` of `failed + answered` queries failed,
+	/// each answered one taking 2ms.
+	fn vector_result(failed: u32, answered: u32) -> OperationResult {
+		let mut histogram = Histogram::<u64>::new(3).unwrap();
+		for _ in 0..answered {
+			histogram.record(2_000).unwrap();
+		}
+		let succeeded = histogram.len();
+		OperationResult::new(OperationMetric::new(None), histogram)
+			.with_query_failures(Some(QueryFailures::new(failed, succeeded)))
+	}
+
+	#[test]
+	fn failure_rate_is_failed_over_attempted() {
+		let f = QueryFailures::new(98, 902);
+		assert_eq!((f.failed, f.attempted), (98, 1000));
+		assert!((f.rate - 0.098).abs() < 1e-12);
+		assert_eq!(f.rate_display(), "9.80%");
+		let none = QueryFailures::new(0, 1000);
+		assert_eq!(none.rate, 0.0);
+		assert!(!none.all_failed());
+		let all = QueryFailures::new(7, 0);
+		assert_eq!(all.rate, 1.0);
+		assert!(all.all_failed());
+		// Nothing attempted is not "everything failed".
+		let empty = QueryFailures::new(0, 0);
+		assert_eq!(empty.rate, 0.0);
+		assert!(!empty.all_failed());
+		// One in ten thousand still reads as non-zero.
+		assert_eq!(QueryFailures::new(1, 9_999).rate_display(), "0.01%");
+	}
+
+	/// Every row matches its header, so a new column cannot shift the others.
+	#[tokio::test]
+	async fn rows_match_their_headers() {
+		let res = vector_result(1, 3);
+		assert_eq!(res.output("x").len(), HEADERS.len());
+		assert_eq!(res.output_cells("x").len(), HEADERS.len());
+		assert_eq!(res.output_csv("x").len(), CSV_HEADERS.len());
+		assert_eq!(SKIP.len() + 1, HEADERS.len());
+		assert_eq!(CSV_SKIP.len() + 1, CSV_HEADERS.len());
+	}
+
+	fn cell(row: &[String], headers: &[&str], name: &str) -> String {
+		row[headers.iter().position(|h| *h == name).unwrap()].clone()
+	}
+
+	/// A partly failing leg is a full row with the failure cell set, which is
+	/// what tells it apart from a skip (`-` throughout); a clean leg reports a
+	/// zero; anything else reports nothing.
+	#[tokio::test]
+	async fn the_failure_cell_tells_a_failing_leg_from_a_clean_one_and_a_skip() {
+		let failing = vector_result(25, 75).output("x");
+		assert_eq!(cell(&failing, &HEADERS, "Failed"), "25.00% (25/100)");
+		assert_eq!(cell(&failing, &HEADERS, "Mean"), "2.00 ms");
+		assert_ne!(failing[1..], SKIP.map(String::from)[..]);
+		let clean = vector_result(0, 10).output("x");
+		assert_eq!(cell(&clean, &HEADERS, "Failed"), "0.00%");
+		let other = OperationResult::new(OperationMetric::new(None), Histogram::new(3).unwrap());
+		assert_eq!(cell(&other.output("x"), &HEADERS, "Failed"), "-");
+		let csv = vector_result(25, 75).output_csv("x");
+		assert_eq!(cell(&csv, &CSV_HEADERS, "Failed_queries"), "25");
+		assert_eq!(cell(&csv, &CSV_HEADERS, "Failure_rate"), "0.250000");
+		let csv = other.output_csv("x");
+		assert_eq!(cell(&csv, &CSV_HEADERS, "Failed_queries"), "-");
+		assert_eq!(cell(&csv, &CSV_HEADERS, "Failure_rate"), "-");
+	}
+
+	/// The failure cell is red when any query failed, and plain otherwise.
+	#[tokio::test]
+	async fn a_failing_leg_is_coloured() {
+		let at = HEADERS.iter().position(|h| *h == "Failed").unwrap();
+		let failing = vector_result(1, 9).output_cells("x");
+		let clean = vector_result(0, 10).output_cells("x");
+		assert_eq!(
+			failing[at].clone(),
+			Cell::new("10.00% (1/10)").fg(Color::Red).add_attribute(Attribute::Bold)
+		);
+		assert_eq!(clean[at].clone(), Cell::new("0.00%"));
+	}
+
+	/// A leg whose every query failed has no latency: its cells are `-`, not
+	/// zeros that would read as the fastest leg in the table.
+	#[tokio::test]
+	async fn a_leg_whose_every_query_failed_shows_no_latency() {
+		let row = vector_result(10, 0).output("x");
+		for name in ["Mean", "Max", "99th", "95th", "Min"] {
+			assert_eq!(cell(&row, &HEADERS, name), "-", "{name}");
+		}
+		assert_eq!(cell(&row, &HEADERS, "Failed"), "100.00% (10/10)");
+		let csv = vector_result(10, 0).output_csv("x");
+		assert_eq!(cell(&csv, &CSV_HEADERS, "Mean"), "-");
+		assert_eq!(cell(&csv, &CSV_HEADERS, "IQR"), "-");
+	}
+
+	/// The JSON carries the counts and the rate for a vector scan, and omits
+	/// the field for anything else.
+	#[tokio::test]
+	async fn failures_are_serialised_for_vector_scans_only() {
+		let json = serde_json::to_value(vector_result(3, 7)).unwrap();
+		assert_eq!(json["query_failures"]["failed"], 3);
+		assert_eq!(json["query_failures"]["attempted"], 10);
+		assert!((json["query_failures"]["rate"].as_f64().unwrap() - 0.3).abs() < 1e-12);
+		let other = OperationResult::new(OperationMetric::new(None), Histogram::new(3).unwrap());
+		assert!(serde_json::to_value(other).unwrap().get("query_failures").is_none());
 	}
 }

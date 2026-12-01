@@ -1,6 +1,6 @@
 #![cfg(feature = "surrealdb3")]
 
-use crate::benchmark::NOT_SUPPORTED_ERROR;
+use crate::benchmark::{NOT_SUPPORTED_ERROR, QueryFailed};
 use crate::dialect::SurrealDBDialect;
 use crate::docker::DockerParams;
 use crate::engine::{BenchmarkClient, BenchmarkEngine, KnnKey, ScanContext, index_poll_interval};
@@ -266,14 +266,37 @@ fn is_surreal_parse_error<E: std::fmt::Display>(e: &E) -> bool {
 }
 
 /// Returns true when a SurrealDB error is the upstream DiskANN runtime
-/// reporting its own search failure. The DiskANN index ANN backend is new
-/// in nightly and surfaces intermittent runtime errors (typically on the
-/// first query against a freshly built graph). Caught at the scan boundary
-/// so the run skips cleanly until the upstream engine stabilises — the
-/// check disappears naturally once the runtime no longer emits this
-/// message.
+/// reporting its own search failure. The DiskANN backend fails a share of its
+/// searches on some builds (9-19% at 147k x 2560-dim in #254), so this is a
+/// result to report, not a capability gap: see [`knn_error`].
 fn is_surreal_diskann_runtime_error<E: std::fmt::Display>(e: &E) -> bool {
 	e.to_string().contains("DiskANN KNN search failed")
+}
+
+/// Maps an error from a KNN query to what the harness should do with it.
+///
+/// - A DiskANN search failure on a DiskANN leg is a [`QueryFailed`]: the
+///   harness counts it and keeps the leg running, so a leg that fails one
+///   query in a thousand reports a 0.1% failure rate instead of vanishing.
+///   Scoped to DiskANN so the same text on another strategy still aborts.
+/// - A parse error on a filtered leg is [`NOT_SUPPORTED_ERROR`]: a build whose
+///   parser will not accept the KNN operator beside a `WHERE` predicate
+///   cannot answer a filtered leg at all, which is a capability gap and
+///   belongs in the output as a skip. Scoped to filtered legs: a parse error
+///   on an unfiltered query is crud-bench emitting bad SurrealQL, and hiding
+///   that would be hiding our own bug.
+/// - Anything else aborts the leg, logged with the query.
+fn knn_error<E>(e: E, sql: &str, is_diskann: bool, is_filtered: bool) -> anyhow::Error
+where
+	E: std::fmt::Display + Into<anyhow::Error>,
+{
+	if is_diskann && is_surreal_diskann_runtime_error(&e) {
+		QueryFailed(e.to_string()).into()
+	} else if is_filtered && is_surreal_parse_error(&e) {
+		anyhow::anyhow!(NOT_SUPPORTED_ERROR)
+	} else {
+		log_sql_err(sql)(e)
+	}
 }
 
 fn log_sql_err<E>(sql: &str) -> impl FnOnce(E) -> anyhow::Error
@@ -1178,13 +1201,6 @@ impl SurrealDB3Client {
 			anyhow::anyhow!("knn_scan called without a vector_query on scan `{}`", scan.name)
 		})?;
 		let is_diskann = matches!(vq.index_strategy, VectorIndexStrategy::DiskAnn { .. });
-		// A build whose parser will not accept the KNN operator beside a
-		// `WHERE` predicate cannot answer a filtered leg at all, which is a
-		// capability gap and belongs in the output as a skip. Scoped to
-		// filtered legs: a parse error on an unfiltered query is crud-bench
-		// emitting bad SurrealQL, and hiding that would be hiding our own bug.
-		// Note this covers only *parse* failures — a filtered query the engine
-		// accepts and then fails on still aborts, as it should.
 		let is_filtered = vq.filter().is_some();
 		let sql = surreal_knn_sql(vq);
 		// Bind the query vector as a SurrealQL array so the server doesn't
@@ -1192,27 +1208,16 @@ impl SurrealDB3Client {
 		let q_value = Value::Array(Array::from(
 			query.iter().map(|f| Value::Number(Number::Float(*f as f64))).collect::<Vec<_>>(),
 		));
-		// DiskANN runtime in current nightly intermittently fails the search
-		// itself even though the index built successfully. Treat that as
-		// NotSupported so the scan skips cleanly — same pattern as the parse
-		// error path in `build_vector_index`. The check is scoped to the
-		// DiskANN strategy so genuine errors on Bruteforce / HNSW still abort.
-		let mut resp = match self.db.query(&sql).bind(("q", q_value)).await {
-			Ok(r) => r,
-			Err(e) if is_diskann && is_surreal_diskann_runtime_error(&e) => {
-				bail!(NOT_SUPPORTED_ERROR)
-			}
-			Err(e) if is_filtered && is_surreal_parse_error(&e) => bail!(NOT_SUPPORTED_ERROR),
-			Err(e) => return Err(log_sql_err(&sql)(e)),
-		};
-		let res: surrealdb::types::Value = match resp.take(0) {
-			Ok(v) => v,
-			Err(e) if is_diskann && is_surreal_diskann_runtime_error(&e) => {
-				bail!(NOT_SUPPORTED_ERROR)
-			}
-			Err(e) if is_filtered && is_surreal_parse_error(&e) => bail!(NOT_SUPPORTED_ERROR),
-			Err(e) => return Err(log_sql_err(&sql)(e)),
-		};
+		// The engine can fail at either step, so both go through the same
+		// classification: see `knn_error`.
+		let mut resp = self
+			.db
+			.query(&sql)
+			.bind(("q", q_value))
+			.await
+			.map_err(|e| knn_error(e, &sql, is_diskann, is_filtered))?;
+		let res: surrealdb::types::Value =
+			resp.take(0).map_err(|e| knn_error(e, &sql, is_diskann, is_filtered))?;
 		let Some(arr) = res.as_array() else {
 			bail!("knn scan: unexpected response shape: {}", res.to_sql());
 		};
@@ -1390,8 +1395,9 @@ impl SurrealDB3Client {
 
 #[cfg(test)]
 mod test {
-	use super::{surreal_filter_field_sql, surreal_knn_sql};
+	use super::{knn_error, surreal_filter_field_sql, surreal_knn_sql};
 	use crate::VectorQuerySpec;
+	use crate::benchmark::{NOT_SUPPORTED_ERROR, is_query_failure};
 	use crate::vectorfilter::FilterColumnType;
 
 	/// Build a resolved [`VectorQuerySpec`] the way the leg expansion hands one
@@ -1471,5 +1477,32 @@ mod test {
 			surreal_knn_sql(&spec(DISKANN, TAGS)),
 			"SELECT id FROM record WHERE embedding <|10,50|> $q AND status IN ['draft', 'archived']"
 		);
+	}
+
+	/// #282: a DiskANN search failure is a failed query to count, not a skip;
+	/// the same text on another strategy aborts; a parse error is a skip on a
+	/// filtered leg only; and nothing else is softened.
+	#[test]
+	fn knn_errors_are_classified() {
+		let diskann = || anyhow::anyhow!("Internal error: DiskANN KNN search failed: io");
+		let parse = || anyhow::anyhow!("Parse error: unexpected token `<|`");
+		let other = || anyhow::anyhow!("connection reset");
+		let sql = "SELECT id FROM record";
+		let counted = knn_error(diskann(), sql, true, false);
+		assert!(is_query_failure(&counted));
+		assert!(counted.to_string().contains("DiskANN KNN search failed"));
+		// Filtered or not, a DiskANN leg counts its failed queries.
+		assert!(is_query_failure(&knn_error(diskann(), sql, true, true)));
+		// The same text off a DiskANN leg is not ours to soften.
+		let hnsw = knn_error(diskann(), sql, false, false);
+		assert!(!is_query_failure(&hnsw));
+		assert_ne!(hnsw.to_string(), NOT_SUPPORTED_ERROR);
+		assert_eq!(knn_error(parse(), sql, false, true).to_string(), NOT_SUPPORTED_ERROR);
+		let unfiltered = knn_error(parse(), sql, false, false);
+		assert_ne!(unfiltered.to_string(), NOT_SUPPORTED_ERROR);
+		assert!(!is_query_failure(&unfiltered));
+		let other = knn_error(other(), sql, true, true);
+		assert_ne!(other.to_string(), NOT_SUPPORTED_ERROR);
+		assert!(!is_query_failure(&other));
 	}
 }

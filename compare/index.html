@@ -301,6 +301,12 @@
       color: var(--sd-text-muted);
       font-weight: 400;
     }
+    .fail-note {
+      font-size: 11px;
+      color: var(--sd-fail);
+      margin-top: 6px;
+      font-weight: 600;
+    }
     .skew {
       font-size: 11px;
       color: var(--sd-write);
@@ -696,6 +702,7 @@
             <option value="q99">p99 latency (µs)</option>
             <option value="recall">Recall@k (mean)</option>
             <option value="recall_p5">Recall@k (5th pct)</option>
+            <option value="failure_rate">Failed queries (%)</option>
           </select>
         </div>
         <div class="control-group">
@@ -765,6 +772,7 @@
    * mean: number, min?: number, max?: number, q99: number, q95?: number,
    * q75?: number, q50?: number, ops: number,
    * recall?: { mean: number, p5: number, min: number, queries: number },
+   * query_failures?: { failed: number, attempted: number, rate: number },
    * label?: string,
    * elapsed?: ElapsedSerde
    * }} OperationResultLike */
@@ -1052,6 +1060,14 @@
   /** @param {OperationResultLike|null} op */
   function getMetric(op, metric) {
     if (!op || typeof op !== "object") return null;
+    // Present on vector scans only. A missing field is an empty cell, not a
+    // zero: a zero says the queries were counted and none failed.
+    if (metric === "failure_rate") {
+      return typeof op.query_failures?.rate === "number" ? op.query_failures.rate * 100 : null;
+    }
+    // A leg whose every query failed recorded no latency; its zeros would
+    // read as the fastest leg on the page.
+    if (allQueriesFailed(op)) return null;
     if (metric === "ops") return typeof op.ops === "number" ? op.ops : null;
     if (metric === "mean") return typeof op.mean === "number" ? op.mean : null;
     if (metric === "q99") return typeof op.q99 === "number" ? op.q99 : Number(op.q99);
@@ -1063,6 +1079,25 @@
     return null;
   }
 
+  /** @param {OperationResultLike|null} op */
+  function allQueriesFailed(op) {
+    const f = op?.query_failures;
+    return !!f && f.attempted > 0 && f.failed === f.attempted;
+  }
+
+  /**
+   * Note for a leg that failed some of its queries, shown whatever metric is
+   * selected. Latency and recall are taken over the queries that succeeded,
+   * so without this a partly failing leg reads as a clean one; and a skipped
+   * leg is an empty cell, which this never is.
+   * @param {OperationResultLike|null} op
+   */
+  function failureNote(op) {
+    const f = op?.query_failures;
+    if (!f || !(f.failed > 0)) return "";
+    return `${(f.rate * 100).toFixed(2)}% of queries failed (${f.failed}/${f.attempted})`;
+  }
+
   /** Metrics where a bigger number is a better result. */
   function higherIsBetter(metric) {
     return metric === "ops" || metric === "recall" || metric === "recall_p5";
@@ -1072,6 +1107,9 @@
   /** @param {OperationResultLike|null} op */
   function µsBoxTuple(op) {
     if (!op || typeof op !== "object") return null;
+    // No latency was recorded, so there is no box; zeros would draw the
+    // fastest one on the page.
+    if (allQueriesFailed(op)) return null;
     const min = op.min;
     const q25 = op.q25;
     const q50 = op.q50;
@@ -1324,6 +1362,7 @@
         q99: "\nµs p99",
         recall: "\nrecall",
         recall_p5: "\nrecall p5",
+        failure_rate: "\n% failed",
       }[metric] ?? "";
       th.textContent = r.displayLabel + metricLabel;
       trh.appendChild(th);
@@ -1353,6 +1392,14 @@
         const td = document.createElement("td");
         if (v == null || !Number.isFinite(v)) {
           td.textContent = "-";
+          // An empty cell alone would read as a skip; a leg whose queries all
+          // failed ran and must say so.
+          if (failureNote(op)) {
+            const fn = document.createElement("div");
+            fn.className = "fail-note";
+            fn.textContent = failureNote(op);
+            td.appendChild(fn);
+          }
           tr.appendChild(td);
           if (r.id !== baseline) tr.appendChild(document.createElement("td")).textContent = "-";
           return;
@@ -1364,6 +1411,12 @@
         const okey = outlierCellKey(r.id, k);
         if (outliers.outOps.has(okey) || outliers.outLatMean.has(okey) || outliers.outLatP99.has(okey)) td.classList.add("out-cell");
 
+        if (failureNote(op)) {
+          const fn = document.createElement("div");
+          fn.className = "fail-note";
+          fn.textContent = failureNote(op);
+          td.appendChild(fn);
+        }
         if (skewNote(op)) {
           const dm = document.createElement("div");
           dm.className = "skew";
@@ -1969,7 +2022,8 @@
           formatter(val, tooltipOpts) {
             const idx = tooltipOpts.dataPointIndex;
             const full = catKeys[idx] || "";
-            const unit = metric === "ops" ? " ops" : metric.startsWith("recall") ? "" : " µs";
+            const unit =
+              metric === "ops" ? " ops" : metric.startsWith("recall") ? "" : metric === "failure_rate" ? "%" : " µs";
             const show = val != null && typeof val === "number" ? val + unit : "—";
             return `${show}\n\n${full}`;
           },
@@ -1983,6 +2037,7 @@
             q99: "p99 latency (µs)",
             recall: "Recall@k (mean)",
             recall_p5: "Recall@k (5th percentile)",
+            failure_rate: "Failed queries (%)",
           }[metric] ?? metric
         }${capApplied}`,
         align: "left",
