@@ -480,13 +480,24 @@ impl Dialect for ArangoDBDialect {}
 impl ArangoDBDialect {
 	/// Bench `tags.*` denotes an array-element index. ArangoDB writes the same
 	/// thing as `tags[*]`, which makes a persistent index store one entry per
-	/// array element. Plain fields pass through unchanged.
+	/// array element; `items.*.sku` likewise becomes `items[*].sku`. Plain
+	/// fields pass through unchanged.
 	pub(crate) fn index_fields(spec: &crate::Index) -> Vec<String> {
 		spec.fields
 			.iter()
-			.map(|f| match f.strip_suffix(".*") {
-				Some(base) => format!("{base}[*]"),
-				None => f.to_string(),
+			.map(|f| {
+				let mut path = String::with_capacity(f.len() + 2);
+				for (i, part) in f.split('.').enumerate() {
+					if part == "*" {
+						path.push_str("[*]");
+					} else {
+						if i > 0 {
+							path.push('.');
+						}
+						path.push_str(part);
+					}
+				}
+				path
 			})
 			.collect()
 	}
@@ -650,5 +661,13 @@ mod tests {
 	fn arangodb_index_fields_leave_plain_fields_untouched() {
 		let spec = index(&["status", "created_at"]);
 		assert_eq!(ArangoDBDialect::index_fields(&spec), vec!["status", "created_at"]);
+	}
+
+	#[test]
+	fn arangodb_index_fields_expand_inner_array_elements() {
+		// A wildcard mid-path expands in place, so the index reads `sku` of
+		// every element rather than a literal `*` attribute.
+		let spec = index(&["items.*.sku", "geo.code"]);
+		assert_eq!(ArangoDBDialect::index_fields(&spec), vec!["items[*].sku", "geo.code"]);
 	}
 }
