@@ -16,6 +16,7 @@ use anyhow::{Result, anyhow, bail};
 use chrono::{NaiveDateTime, TimeZone, Utc};
 use rust_decimal::Decimal;
 use std::hint::black_box;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::{Client, NoTls, Row};
 
@@ -65,6 +66,57 @@ fn pgvector_op_for(d: VectorDistance) -> &'static str {
 		VectorDistance::InnerProduct => "<#>",
 		VectorDistance::Manhattan => "<+>",
 	}
+}
+
+/// The session statements that put pgvector's iterative-scan settings where
+/// a resolved HNSW leg needs them.
+///
+/// An `iterative_scan` leg sets the mode and either sets `hnsw.max_scan_tuples`
+/// or resets it to pgvector's default, so a bound from an earlier scan never
+/// leaks into one that did not ask for it. A default leg switches iterative
+/// scans back off only when `was_set` says this session had them on: a
+/// session that never did is already at the default, and leaving it alone
+/// keeps a default run working on a pgvector without the GUC.
+fn iterative_scan_sql(vq: &VectorQuerySpec, was_set: bool) -> Vec<String> {
+	match &vq.iterative_scan {
+		Some(iterative) => vec![
+			format!("SET hnsw.iterative_scan = {}", iterative.mode.as_str()),
+			match iterative.max_scan_tuples {
+				Some(n) => format!("SET hnsw.max_scan_tuples = {n}"),
+				None => "RESET hnsw.max_scan_tuples".to_string(),
+			},
+			match iterative.scan_mem_multiplier {
+				Some(m) => format!("SET hnsw.scan_mem_multiplier = {m}"),
+				None => "RESET hnsw.scan_mem_multiplier".to_string(),
+			},
+		],
+		None if was_set => vec![
+			"SET hnsw.iterative_scan = off".to_string(),
+			"RESET hnsw.max_scan_tuples".to_string(),
+			"RESET hnsw.scan_mem_multiplier".to_string(),
+		],
+		None => Vec::new(),
+	}
+}
+
+/// Whether a server with `extensions`, and pgvector at `pgvector_version`
+/// (`pg_extension.extversion`, `None` when it is not installed), can run an
+/// `iterative_scan` leg over `strategy`.
+///
+/// Only pgvector's HNSW index has the setting, and only from 0.8: on an older
+/// pgvector the first `SET hnsw.iterative_scan` fails, which would end the
+/// whole benchmark rather than skip the one scan that asked for it.
+fn supports_iterative_scan(
+	extensions: Extensions,
+	strategy: &VectorIndexStrategy,
+	pgvector_version: Option<&str>,
+) -> bool {
+	extensions != Extensions::None
+		&& matches!(strategy, VectorIndexStrategy::Hnsw { .. })
+		&& pgvector_version.is_some_and(|v| {
+			let mut parts = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+			(parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (0, 8)
+		})
 }
 
 /// Calculate Postgres specific memory allocation
@@ -278,6 +330,7 @@ impl BenchmarkEngine<PostgresClient> for PostgresClientProvider {
 			kt: self.0,
 			columns: self.1.clone(),
 			extensions: self.3,
+			iterative_scan_set: AtomicBool::new(false),
 		})
 	}
 }
@@ -288,6 +341,11 @@ pub(crate) struct PostgresClient {
 	columns: Columns,
 	/// The extensions the server has installed.
 	extensions: Extensions,
+	/// Whether this session has had `hnsw.iterative_scan` set by an
+	/// `iterative_scan` scan, and so must have it switched back off before a
+	/// default one. Tracked rather than reset unconditionally, so a default run
+	/// still works against a pgvector older than 0.8, which has no such GUC.
+	iterative_scan_set: AtomicBool,
 }
 
 impl BenchmarkClient for PostgresClient {
@@ -543,6 +601,11 @@ impl BenchmarkClient for PostgresClient {
 	/// which is per session. Applying it here puts it on every client's own
 	/// connection before the leg runs, and lets a sweep change it between legs
 	/// without rebuilding the index.
+	///
+	/// The iterative-scan settings are session state too, and the same sessions
+	/// run every scan, so they are applied for every HNSW leg: switched on for
+	/// an `iterative_scan` scan and back off for the next default one, which
+	/// would otherwise measure the tuned configuration under the default's name.
 	async fn prepare_vector_search(&self, vq: &VectorQuerySpec) -> Result<()> {
 		let search = vq.index_strategy.search_value();
 		match vq.index_strategy {
@@ -550,6 +613,11 @@ impl BenchmarkClient for PostgresClient {
 				..
 			} => {
 				self.client.execute(&format!("SET hnsw.ef_search = {search}"), &[]).await?;
+				for stmt in iterative_scan_sql(vq, self.iterative_scan_set.load(Ordering::Relaxed))
+				{
+					self.client.execute(&stmt, &[]).await?;
+				}
+				self.iterative_scan_set.store(vq.iterative_scan.is_some(), Ordering::Relaxed);
 			}
 			// pgvectorscale takes the DiskANN search list from its own per-session
 			// GUC. The rescore count does not apply to the `plain` layout.
@@ -563,6 +631,26 @@ impl BenchmarkClient for PostgresClient {
 			_ => {}
 		}
 		Ok(())
+	}
+
+	/// Iterative scans are a pgvector HNSW setting from pgvector 0.8 on;
+	/// pgvectorscale's DiskANN, a server without pgvector and an older pgvector
+	/// have nothing to apply it to. The version is read from the server, since
+	/// `-i` and `-e` can point the run at any pgvector.
+	async fn supports_vector_query(&self, vq: &VectorQuerySpec) -> Result<bool> {
+		if vq.iterative_scan.is_none() {
+			return Ok(true);
+		}
+		let version: Option<String> = if self.extensions == Extensions::None {
+			None
+		} else {
+			self.client
+				.query_opt("SELECT extversion FROM pg_extension WHERE extname = 'vector'", &[])
+				.await?
+				.map(|row| row.try_get(0))
+				.transpose()?
+		};
+		Ok(supports_iterative_scan(self.extensions, &vq.index_strategy, version.as_deref()))
 	}
 
 	async fn scan_vector_u32(
@@ -1061,7 +1149,7 @@ fn get_column_type(column_type: &ColumnType) -> &'static str {
 
 #[cfg(test)]
 mod test {
-	use super::pgvector_knn_sql;
+	use super::{Extensions, iterative_scan_sql, pgvector_knn_sql, supports_iterative_scan};
 	use crate::VectorQuerySpec;
 
 	/// Build a resolved [`VectorQuerySpec`] the way the leg expansion hands one
@@ -1103,6 +1191,81 @@ mod test {
 			)),
 			r#"SELECT id FROM record WHERE "status" IN ('draft', 'archived') ORDER BY "embedding" <=> $1 LIMIT 10"#
 		);
+	}
+
+	/// Build a resolved HNSW spec with `iterative` as its `iterative_scan`.
+	fn iterative(iterative: &str) -> VectorQuerySpec {
+		let json = format!(
+			r#"{{ "field": "embedding", "top_k": 10, "distance": "cosine",
+			   "index_strategy": {HNSW}, "iterative_scan": {iterative} }}"#
+		);
+		serde_json::from_str(&json).expect("spec parses")
+	}
+
+	/// Iterative scans are session state on a pooled connection: a tuned scan
+	/// must not leave them on for the default scan that follows it, and a bound
+	/// it did not ask for must not survive from an earlier one.
+	#[test]
+	fn iterative_scans_are_set_and_switched_back_off() {
+		assert_eq!(
+			iterative_scan_sql(&iterative(r#"{ "mode": "relaxed_order" }"#), false),
+			[
+				"SET hnsw.iterative_scan = relaxed_order",
+				"RESET hnsw.max_scan_tuples",
+				"RESET hnsw.scan_mem_multiplier"
+			]
+		);
+		assert_eq!(
+			iterative_scan_sql(
+				&iterative(
+					r#"{ "mode": "strict_order", "max_scan_tuples": 40000, "scan_mem_multiplier": 2.5 }"#
+				),
+				true
+			),
+			[
+				"SET hnsw.iterative_scan = strict_order",
+				"SET hnsw.max_scan_tuples = 40000",
+				"SET hnsw.scan_mem_multiplier = 2.5"
+			]
+		);
+		assert_eq!(
+			iterative_scan_sql(&spec(HNSW, "[]"), true),
+			[
+				"SET hnsw.iterative_scan = off",
+				"RESET hnsw.max_scan_tuples",
+				"RESET hnsw.scan_mem_multiplier"
+			]
+		);
+		// A session that never turned them on is left alone.
+		assert!(iterative_scan_sql(&spec(HNSW, "[]"), false).is_empty());
+	}
+
+	/// Iterative scans run only where the setting exists: pgvector 0.8 or later,
+	/// on its HNSW index. Anywhere else the scan is skipped, not failed.
+	#[test]
+	fn iterative_scans_need_pgvector_0_8_and_hnsw() {
+		let hnsw = spec(HNSW, "[]").index_strategy;
+		let diskann = spec(
+			r#"{ "kind": "diskann", "degree": 64, "l_build": 100, "alpha": 1.2, "l_search": 100 }"#,
+			"[]",
+		)
+		.index_strategy;
+		for version in ["0.8.0", "0.8.7", "0.9", "1.0.0"] {
+			assert!(
+				supports_iterative_scan(Extensions::Pgvector, &hnsw, Some(version)),
+				"{version}"
+			);
+			assert!(supports_iterative_scan(Extensions::Pgvectorscale, &hnsw, Some(version)));
+		}
+		for version in ["0.7.4", "0.5.1", "garbage"] {
+			assert!(
+				!supports_iterative_scan(Extensions::Pgvector, &hnsw, Some(version)),
+				"{version}"
+			);
+		}
+		assert!(!supports_iterative_scan(Extensions::Pgvector, &hnsw, None));
+		assert!(!supports_iterative_scan(Extensions::None, &hnsw, Some("0.8.7")));
+		assert!(!supports_iterative_scan(Extensions::Pgvectorscale, &diskann, Some("0.8.7")));
 	}
 }
 
