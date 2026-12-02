@@ -477,9 +477,9 @@ block describes one KNN benchmark:
   unfiltered baseline — see [Filtered KNN](#filtered-knn).
 - `filter_index`: `true` to index each filter column before the legs (untimed) and drop it after —
   see [Indexed filter columns](#indexed-filter-columns). Default `false`.
-- `iterative_scan`: `{ mode = "relaxed_order" | "strict_order", max_scan_tuples }` to run pgvector's
-  HNSW scan iteratively — see [Iterative index scans](#iterative-index-scans). HNSW only;
-  `max_scan_tuples` is optional. Engines without the setting skip the scan.
+- `iterative_scan`: `{ mode = "relaxed_order" | "strict_order", max_scan_tuples, scan_mem_multiplier }`
+  to run pgvector's HNSW scan iteratively — see [Iterative index scans](#iterative-index-scans). HNSW
+  only; both bounds are optional. Engines without the setting skip the scan.
 - `tie_epsilon`: relative tolerance when deciding whether a returned neighbour counts as correct
   (default `0.0`, i.e. strict recall@k). Engines compute distances at different precisions, so rows
   straddling the k-th boundary can swap without any real quality difference; a small tolerance stops
@@ -802,7 +802,15 @@ iterative_scan = { mode = "relaxed_order", max_scan_tuples = 20000 }
 | key | pgvector setting | values |
 |---|---|---|
 | `mode` | `hnsw.iterative_scan` | `relaxed_order` (results may be slightly out of distance order, which recall does not count) or `strict_order` |
-| `max_scan_tuples` | `hnsw.max_scan_tuples` | optional; pgvector's default, 20000, when left out |
+| `max_scan_tuples` | `hnsw.max_scan_tuples` | optional, 1 to 2147483647; pgvector's default, 20000, when left out |
+| `scan_mem_multiplier` | `hnsw.scan_mem_multiplier` | optional, 1 to 1000; pgvector's default, 1, when left out |
+
+A scan ends at whichever bound it reaches first: `max_scan_tuples` visited tuples, or memory past
+`work_mem` × `scan_mem_multiplier`. A visited tuple costs roughly 200 to 250 bytes, so at Postgres's
+default 4 MB `work_mem` the memory bound stops a scan near 20000 tuples. A higher `max_scan_tuples`
+is not reached unless `scan_mem_multiplier` is raised with it. `--optimised` raises `work_mem` to at
+least 32 MB, which raises the memory bound as well, so an iterative leg run with and without
+`--optimised` is not the same configuration.
 
 Both are session settings, so they are applied on every client's connection before each leg, the
 same way as `hnsw.ef_search`, and switched back off before the next scan that does not ask for them.
@@ -811,8 +819,9 @@ A tuned scan is not pgvector's default, so `config/vector-filtered.toml` runs it
 (`iterative_scan = relaxed_order`) and in the scan's `vector_query` in the JSON results.
 
 `iterative_scan` requires an HNSW strategy. It applies to `postgres+pgvector` and the HNSW legs of
-`postgres+pgvectorscale`; every other engine skips the scan (`-`) before building its index, rather
-than run its default under the variant's name.
+`postgres+pgvectorscale`, when the server's pgvector is 0.8 or later. Every other engine, and an older
+pgvector, skips the scan (`-`) before building its index, rather than run its default under the
+variant's name or fail on the setting.
 
 Iterative scans close the gap that `filter_index` leaves at moderate selectivity. At 1% the planner
 already answers from the filter-column index with an exact sort, but at 10% it keeps the HNSW scan

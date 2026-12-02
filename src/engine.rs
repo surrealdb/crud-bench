@@ -365,8 +365,16 @@ pub(crate) trait BenchmarkClient: Sync + Send + 'static {
 	/// default declines engine-specific tuning — an `iterative_scan` variant —
 	/// since running the engine's default under that variant's label would
 	/// report a tuned number that was never tuned.
-	fn supports_vector_query(&self, vq: &VectorQuerySpec) -> bool {
-		vq.iterative_scan.is_none()
+	///
+	/// It may ask the server, since whether a setting exists can depend on the
+	/// version running: the answer has to be a skip, not an error at the first
+	/// leg that discards the whole benchmark.
+	fn supports_vector_query(
+		&self,
+		vq: &VectorQuerySpec,
+	) -> impl Future<Output = Result<bool>> + Send {
+		let supported = vq.iterative_scan.is_none();
+		async move { Ok(supported) }
 	}
 
 	/// Apply a scan's search-time parameters to this client, before its leg runs.

@@ -265,9 +265,12 @@ filters = [
 # discards those that do not match, so recall falls as the predicate narrows.
 # An iterative scan keeps reading the index until enough rows pass the filter,
 # bounded by `hnsw.max_scan_tuples` (pgvector's default, 20000, when
-# `max_scan_tuples` is left out). `relaxed_order` may return the top k slightly
-# out of distance order, which recall does not count against it;
-# `strict_order` does not.
+# `max_scan_tuples` is left out) and by memory: `work_mem` ×
+# `hnsw.scan_mem_multiplier`, which at the default 4 MB `work_mem` also ends a
+# scan near 20000 tuples. Raise `scan_mem_multiplier` with any higher
+# `max_scan_tuples`, or the higher bound is never reached. `relaxed_order` may
+# return the top k slightly out of distance order, which recall does not count
+# against it; `strict_order` does not.
 #
 # This is a tuned configuration, not pgvector's default, so it runs beside the
 # default HNSW run above rather than replacing it, and every leg label names it.

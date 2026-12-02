@@ -674,6 +674,12 @@ fn collect_vector_filter_fields(scans: &[Scan], columns: &Columns) -> Result<Vec
 					i32::MAX
 				);
 			}
+			if iterative.scan_mem_multiplier.is_some_and(|m| !(1.0..=1000.0).contains(&m)) {
+				bail!(
+					"scan `{}`: `iterative_scan.scan_mem_multiplier` must be between 1 and 1000",
+					scan.name
+				);
+			}
 		}
 		for (i, filter) in vq.filters.iter().enumerate() {
 			filter.validate(columns).map_err(|e| anyhow::anyhow!("scan `{}`: {e}", scan.name))?;
@@ -872,8 +878,33 @@ pub(crate) struct IterativeScan {
 	pub(crate) mode: IterativeScanMode,
 	/// Upper bound on the index tuples one query visits
 	/// (`hnsw.max_scan_tuples`). Unset keeps pgvector's default of 20000.
+	///
+	/// Not the only bound: pgvector also ends the scan once its memory passes
+	/// `work_mem` × `scan_mem_multiplier`, at roughly 200 to 250 bytes a
+	/// visited tuple, so at the default 4 MB `work_mem` a bound much above
+	/// 20000 is never reached unless `scan_mem_multiplier` is raised with it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) max_scan_tuples: Option<u32>,
+	/// The scan's memory budget as a multiple of `work_mem`
+	/// (`hnsw.scan_mem_multiplier`, 1 to 1000). Unset keeps pgvector's
+	/// default of 1.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) scan_mem_multiplier: Option<f64>,
+}
+
+impl IterativeScan {
+	/// How a leg run with this setting is labelled: the mode, and each bound
+	/// the config set, so a tuned bound is never read as pgvector's default.
+	pub(crate) fn label(&self) -> String {
+		let mut parts = vec![format!("iterative_scan = {}", self.mode.as_str())];
+		if let Some(n) = self.max_scan_tuples {
+			parts.push(format!("max_scan_tuples = {n}"));
+		}
+		if let Some(m) = self.scan_mem_multiplier {
+			parts.push(format!("scan_mem_multiplier = {m}"));
+		}
+		parts.join(", ")
+	}
 }
 
 /// The `hnsw.iterative_scan` values that turn iterative scans on.
@@ -1658,6 +1689,17 @@ mod test {
 				.unwrap_err()
 				.to_string();
 		assert!(err.contains("max_scan_tuples"), "{err}");
+		// pgvector accepts a memory multiplier from 1 to 1000.
+		iterative_scan(HNSW, r#"{ "mode": "relaxed_order", "scan_mem_multiplier": 2.5 }"#).unwrap();
+		for bad in ["0.5", "1001"] {
+			let err = iterative_scan(
+				HNSW,
+				&format!(r#"{{ "mode": "relaxed_order", "scan_mem_multiplier": {bad} }}"#),
+			)
+			.unwrap_err()
+			.to_string();
+			assert!(err.contains("scan_mem_multiplier"), "{err}");
+		}
 		// A misspelt mode is a parse error, not a silent default.
 		assert!(iterative_scan(HNSW, r#"{ "mode": "relaxed" }"#).is_err());
 	}

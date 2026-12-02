@@ -85,13 +85,38 @@ fn iterative_scan_sql(vq: &VectorQuerySpec, was_set: bool) -> Vec<String> {
 				Some(n) => format!("SET hnsw.max_scan_tuples = {n}"),
 				None => "RESET hnsw.max_scan_tuples".to_string(),
 			},
+			match iterative.scan_mem_multiplier {
+				Some(m) => format!("SET hnsw.scan_mem_multiplier = {m}"),
+				None => "RESET hnsw.scan_mem_multiplier".to_string(),
+			},
 		],
 		None if was_set => vec![
 			"SET hnsw.iterative_scan = off".to_string(),
 			"RESET hnsw.max_scan_tuples".to_string(),
+			"RESET hnsw.scan_mem_multiplier".to_string(),
 		],
 		None => Vec::new(),
 	}
+}
+
+/// Whether a server with `extensions`, and pgvector at `pgvector_version`
+/// (`pg_extension.extversion`, `None` when it is not installed), can run an
+/// `iterative_scan` leg over `strategy`.
+///
+/// Only pgvector's HNSW index has the setting, and only from 0.8: on an older
+/// pgvector the first `SET hnsw.iterative_scan` fails, which would end the
+/// whole benchmark rather than skip the one scan that asked for it.
+fn supports_iterative_scan(
+	extensions: Extensions,
+	strategy: &VectorIndexStrategy,
+	pgvector_version: Option<&str>,
+) -> bool {
+	extensions != Extensions::None
+		&& matches!(strategy, VectorIndexStrategy::Hnsw { .. })
+		&& pgvector_version.is_some_and(|v| {
+			let mut parts = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+			(parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (0, 8)
+		})
 }
 
 /// Calculate Postgres specific memory allocation
@@ -608,12 +633,24 @@ impl BenchmarkClient for PostgresClient {
 		Ok(())
 	}
 
-	/// Iterative scans are a pgvector HNSW setting; pgvectorscale's DiskANN and
-	/// a server without pgvector have nothing to apply it to.
-	fn supports_vector_query(&self, vq: &VectorQuerySpec) -> bool {
-		vq.iterative_scan.is_none()
-			|| (self.extensions != Extensions::None
-				&& matches!(vq.index_strategy, VectorIndexStrategy::Hnsw { .. }))
+	/// Iterative scans are a pgvector HNSW setting from pgvector 0.8 on;
+	/// pgvectorscale's DiskANN, a server without pgvector and an older pgvector
+	/// have nothing to apply it to. The version is read from the server, since
+	/// `-i` and `-e` can point the run at any pgvector.
+	async fn supports_vector_query(&self, vq: &VectorQuerySpec) -> Result<bool> {
+		if vq.iterative_scan.is_none() {
+			return Ok(true);
+		}
+		let version: Option<String> = if self.extensions == Extensions::None {
+			None
+		} else {
+			self.client
+				.query_opt("SELECT extversion FROM pg_extension WHERE extname = 'vector'", &[])
+				.await?
+				.map(|row| row.try_get(0))
+				.transpose()?
+		};
+		Ok(supports_iterative_scan(self.extensions, &vq.index_strategy, version.as_deref()))
 	}
 
 	async fn scan_vector_u32(
@@ -1112,7 +1149,7 @@ fn get_column_type(column_type: &ColumnType) -> &'static str {
 
 #[cfg(test)]
 mod test {
-	use super::{iterative_scan_sql, pgvector_knn_sql};
+	use super::{Extensions, iterative_scan_sql, pgvector_knn_sql, supports_iterative_scan};
 	use crate::VectorQuerySpec;
 
 	/// Build a resolved [`VectorQuerySpec`] the way the leg expansion hands one
@@ -1172,21 +1209,63 @@ mod test {
 	fn iterative_scans_are_set_and_switched_back_off() {
 		assert_eq!(
 			iterative_scan_sql(&iterative(r#"{ "mode": "relaxed_order" }"#), false),
-			["SET hnsw.iterative_scan = relaxed_order", "RESET hnsw.max_scan_tuples"]
+			[
+				"SET hnsw.iterative_scan = relaxed_order",
+				"RESET hnsw.max_scan_tuples",
+				"RESET hnsw.scan_mem_multiplier"
+			]
 		);
 		assert_eq!(
 			iterative_scan_sql(
-				&iterative(r#"{ "mode": "strict_order", "max_scan_tuples": 40000 }"#),
+				&iterative(
+					r#"{ "mode": "strict_order", "max_scan_tuples": 40000, "scan_mem_multiplier": 2.5 }"#
+				),
 				true
 			),
-			["SET hnsw.iterative_scan = strict_order", "SET hnsw.max_scan_tuples = 40000"]
+			[
+				"SET hnsw.iterative_scan = strict_order",
+				"SET hnsw.max_scan_tuples = 40000",
+				"SET hnsw.scan_mem_multiplier = 2.5"
+			]
 		);
 		assert_eq!(
 			iterative_scan_sql(&spec(HNSW, "[]"), true),
-			["SET hnsw.iterative_scan = off", "RESET hnsw.max_scan_tuples"]
+			[
+				"SET hnsw.iterative_scan = off",
+				"RESET hnsw.max_scan_tuples",
+				"RESET hnsw.scan_mem_multiplier"
+			]
 		);
 		// A session that never turned them on is left alone.
 		assert!(iterative_scan_sql(&spec(HNSW, "[]"), false).is_empty());
+	}
+
+	/// Iterative scans run only where the setting exists: pgvector 0.8 or later,
+	/// on its HNSW index. Anywhere else the scan is skipped, not failed.
+	#[test]
+	fn iterative_scans_need_pgvector_0_8_and_hnsw() {
+		let hnsw = spec(HNSW, "[]").index_strategy;
+		let diskann = spec(
+			r#"{ "kind": "diskann", "degree": 64, "l_build": 100, "alpha": 1.2, "l_search": 100 }"#,
+			"[]",
+		)
+		.index_strategy;
+		for version in ["0.8.0", "0.8.7", "0.9", "1.0.0"] {
+			assert!(
+				supports_iterative_scan(Extensions::Pgvector, &hnsw, Some(version)),
+				"{version}"
+			);
+			assert!(supports_iterative_scan(Extensions::Pgvectorscale, &hnsw, Some(version)));
+		}
+		for version in ["0.7.4", "0.5.1", "garbage"] {
+			assert!(
+				!supports_iterative_scan(Extensions::Pgvector, &hnsw, Some(version)),
+				"{version}"
+			);
+		}
+		assert!(!supports_iterative_scan(Extensions::Pgvector, &hnsw, None));
+		assert!(!supports_iterative_scan(Extensions::None, &hnsw, Some("0.8.7")));
+		assert!(!supports_iterative_scan(Extensions::Pgvectorscale, &diskann, Some("0.8.7")));
 	}
 }
 
