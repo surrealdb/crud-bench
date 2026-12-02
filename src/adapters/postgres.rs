@@ -1104,6 +1104,25 @@ mod test {
 			r#"SELECT id FROM record WHERE "status" IN ('draft', 'archived') ORDER BY "embedding" <=> $1 LIMIT 10"#
 		);
 	}
+
+	/// A compound predicate renders fully parenthesised in the `WHERE`
+	/// clause, with `NOT` for negation.
+	#[test]
+	fn a_compound_filter_stays_grouped() {
+		assert_eq!(
+			pgvector_knn_sql(&spec(
+				HNSW,
+				r#"[{ "name": "mix", "and": [
+					{ "or": [
+						{ "field": "status", "op": "eq", "value": "archived" },
+						{ "not": { "field": "number", "op": "lte", "value": 50 } }
+					] },
+					{ "field": "active", "op": "eq", "value": true }
+				] }]"#
+			)),
+			r#"SELECT id FROM record WHERE (("status" = 'archived' OR (NOT ("number" <= 50))) AND "active" = true) ORDER BY "embedding" <=> $1 LIMIT 10"#
+		);
+	}
 }
 
 #[cfg(test)]

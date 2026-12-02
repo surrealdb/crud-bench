@@ -708,7 +708,7 @@ A filter is a named predicate, `{ name, field, op, value }` for one comparison, 
   than in another. Datetime and decimal literals name their type, so each engine is sent its own
   literal for them:
   - `{ datetime = "2020-01-01T00:00:00Z" }`, or an unquoted TOML datetime: RFC 3339 with an offset,
-    in whole seconds. SurrealDB gets `d'2020-01-01T00:00:00Z'`, Postgres
+    in whole seconds, and in years 1 to 9999 once converted to UTC. SurrealDB gets `d'2020-01-01T00:00:00Z'`, Postgres
     `TIMESTAMP '2020-01-01 00:00:00'` (the column is a `TIMESTAMP` in UTC), and Redis the epoch
     seconds, which is how it stores the column.
   - `{ decimal = "12.5" }`, quoted because a TOML number is an f64 first. SurrealDB gets `12.5dec`,

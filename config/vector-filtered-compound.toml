@@ -17,7 +17,8 @@
 # literal for them rather than a string it would compare as a string:
 #
 #   value = { datetime = "2020-01-01T00:00:00Z" }   # RFC 3339, with an offset,
-#                                                   # whole seconds
+#                                                   # whole seconds, years 1 to
+#                                                   # 9999 once in UTC
 #   value = 2020-01-01T00:00:00Z                    # the same, as a TOML datetime
 #   value = { decimal = "12.5" }                    # quoted: a TOML number is an
 #                                                   # f64 first
@@ -145,9 +146,15 @@ filters = [
     ] },
 ]
 
-# The bruteforce run again with every filter column indexed first, which
-# SurrealDB declares with the column's type (`datetime`, `decimal`, ...) so its
-# KNN pre-filter can use the index.
+# ----------------------------------------------------------------------------
+# The bruteforce and HNSW runs again with `filter_index = true`: each filter
+# column, including those inside a compound, is indexed before the legs
+# (untimed) and dropped after. SurrealDB also declares the column's type
+# (`datetime`, `decimal`, ...), which its KNN pre-filter requires; Redis indexes
+# filter columns as part of the vector index already, so its two variants
+# measure the same configuration.
+# ----------------------------------------------------------------------------
+
 [[scans.runs]]
 name = "bruteforce knn(10) · filter index"
 iterations = 50
@@ -157,6 +164,43 @@ field = "embedding"
 top_k = 10
 distance = "cosine"
 index_strategy = { kind = "bruteforce" }
+holdout = { count = 100, seed = 42 }
+filter_index = true
+filters = [
+    { name = "recent~18%", field = "created_at", op = "gte", value = 2020-01-01T00:00:00Z },
+    { name = "window~6%", and = [
+        { field = "created_at", op = "gte", value = { datetime = "2000-01-01T00:00:00Z" } },
+        { field = "created_at", op = "lt", value = { datetime = "2003-07-01T00:00:00Z" } },
+    ] },
+    { name = "cheap~10%", field = "price", op = "lt", value = { decimal = "100000" } },
+    { name = "rate~50%", field = "rate", op = "in", value = [{ decimal = "0.5" }, { decimal = "1.25" }] },
+    { name = "and~3%", and = [
+        { field = "status", op = "eq", value = "published" },
+        { field = "number", op = "lte", value = 500 },
+    ] },
+    { name = "or~47%", or = [
+        { field = "status", op = "eq", value = "archived" },
+        { field = "city", op = "eq", value = "london" },
+    ] },
+    { name = "not~67%", not = { field = "status", op = "eq", value = "published" } },
+    { name = "nested~21%", and = [
+        { or = [
+            { field = "status", op = "eq", value = "draft" },
+            { field = "active", op = "eq", value = true },
+        ] },
+        { not = { field = "number", op = "lte", value = 2500 } },
+        { field = "created_at", op = "lt", value = { datetime = "2010-01-01T00:00:00Z" } },
+    ] },
+]
+
+[[scans.runs]]
+name = "hnsw knn(10) m=16 efc=200 · filter index"
+
+[scans.runs.vector_query]
+field = "embedding"
+top_k = 10
+distance = "cosine"
+index_strategy = { kind = "hnsw", m = 16, ef_construction = 200, ef_search = 64 }
 holdout = { count = 100, seed = 42 }
 filter_index = true
 filters = [

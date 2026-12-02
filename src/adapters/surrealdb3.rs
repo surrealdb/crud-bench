@@ -1416,6 +1416,14 @@ mod test {
 			surreal_filter_field_sql("active", FilterColumnType::Bool),
 			"DEFINE FIELD active ON TABLE record TYPE bool"
 		);
+		assert_eq!(
+			surreal_filter_field_sql("created_at", FilterColumnType::Datetime),
+			"DEFINE FIELD created_at ON TABLE record TYPE datetime"
+		);
+		assert_eq!(
+			surreal_filter_field_sql("price", FilterColumnType::Decimal),
+			"DEFINE FIELD price ON TABLE record TYPE decimal"
+		);
 	}
 
 	fn spec(strategy: &str, filters: &str) -> VectorQuerySpec {
@@ -1472,6 +1480,25 @@ mod test {
 		assert_eq!(
 			surreal_knn_sql(&spec(DISKANN, TAGS)),
 			"SELECT id FROM record WHERE embedding <|10,50|> $q AND status IN ['draft', 'archived']"
+		);
+	}
+
+	/// A compound predicate after the KNN operator keeps its own parentheses,
+	/// so `AND` cannot bind to its first child alone.
+	#[test]
+	fn a_compound_filter_after_the_knn_operator_stays_grouped() {
+		let or = r#"[{ "name": "or", "or": [
+			{ "field": "status", "op": "eq", "value": "archived" },
+			{ "field": "number", "op": "lte", "value": 50 }
+		] }]"#;
+		assert_eq!(
+			surreal_knn_sql(&spec(HNSW, or)),
+			"SELECT id FROM record WHERE embedding <|10,64|> $q AND (status = 'archived' OR number <= 50)"
+		);
+		let not = r#"[{ "name": "not", "not": { "field": "status", "op": "eq", "value": "published" } }]"#;
+		assert_eq!(
+			surreal_knn_sql(&spec(HNSW, not)),
+			"SELECT id FROM record WHERE embedding <|10,64|> $q AND (!(status = 'published'))"
 		);
 	}
 }

@@ -44,7 +44,6 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::str::FromStr;
 
 /// Characters permitted in a text literal.
 ///
@@ -170,7 +169,7 @@ impl FilterScalar {
 		match self {
 			FilterScalar::Decimal(DecimalLiteral {
 				decimal,
-			}) => Decimal::from_str(decimal).ok(),
+			}) => Decimal::from_str_exact(decimal).ok(),
 			_ => None,
 		}
 	}
@@ -248,19 +247,29 @@ impl FilterScalar {
 				if dt.timestamp_subsec_nanos() != 0 {
 					bail!("datetime filter value {text:?} must be a whole second");
 				}
-				// PostgreSQL has no year 0, and RFC 3339 has no year past 9999.
-				if dt.with_timezone(&Utc).year() < 1 {
-					bail!("datetime filter value {text:?} must be in year 1 or later");
+				// Engines are sent the UTC time. PostgreSQL has no year 0 and reads
+				// no five-digit year, and an offset can carry a time written in
+				// year 9999 or year 1 across that bound.
+				let year = dt.with_timezone(&Utc).year();
+				if !(1..=9999).contains(&year) {
+					bail!(
+						"datetime filter value {text:?} is in UTC year {year}; it must be in \
+						 years 1 to 9999"
+					);
 				}
 				Ok(())
 			}
 			FilterScalar::Decimal(DecimalLiteral {
 				decimal,
 			}) => {
-				let Some(d) = self.decimal() else {
-					bail!(
-						"decimal filter value {decimal:?} is not a decimal number, e.g. \"12.5\""
-					);
+				// Exact, so that a literal past 28 places is refused rather than
+				// rounded into a value it does not name, then checked.
+				let d = match Decimal::from_str_exact(decimal) {
+					Ok(d) => d,
+					Err(e) => bail!(
+						"decimal filter value {decimal:?} is not a decimal number held exactly \
+						 ({e}), e.g. \"12.5\""
+					),
 				};
 				let (digits, scale) = crate::valueprovider::decimal_shape(&d);
 				if digits > MAX_DECIMAL_DIGITS || scale > MAX_DECIMAL_SCALE {
@@ -1226,6 +1235,7 @@ mod test {
 	use super::*;
 	use crate::dialect::{AnsiSqlDialect, SurrealDBDialect};
 	use chrono::TimeZone;
+	use std::str::FromStr;
 
 	const TEMPLATE: &str = r#"{
 		"number": "int:1..5000",
@@ -1526,6 +1536,10 @@ mod test {
 			r#"{"datetime":"yesterday"}"#,
 			// Not a whole second.
 			r#"{"datetime":"2020-01-01T00:00:00.5Z"}"#,
+			// Written in year 9999 or year 1, but in year 10000 or year 0 in UTC,
+			// which is the time each engine is sent.
+			r#"{"datetime":"9999-12-31T23:00:00-02:00"}"#,
+			r#"{"datetime":"0001-01-01T00:30:00+01:00"}"#,
 			// A string, a number, or a decimal is not a datetime.
 			r#""2020-01-01T00:00:00Z""#,
 			r#"1577836800"#,
@@ -1534,6 +1548,17 @@ mod test {
 			let json = format!(r#"{{"name":"d","field":"created_at","op":"lt","value":{bad}}}"#);
 			assert!(filter(&json).validate(&vp).is_err(), "{bad}");
 		}
+		// The bounds themselves are fine.
+		for ok in ["9999-12-31T23:59:59Z", "9999-12-31T21:59:59-02:00", "0001-01-01T00:00:00Z"] {
+			let json = format!(
+				r#"{{"name":"d","field":"created_at","op":"lt","value":{{"datetime":"{ok}"}}}}"#
+			);
+			filter(&json).validate(&vp).unwrap();
+		}
+		let f = filter(
+			r#"{"name":"d","field":"created_at","op":"lt","value":{"datetime":"9999-12-31T21:59:59-02:00"}}"#,
+		);
+		assert_eq!(ansi(&f), r#""created_at" < TIMESTAMP '9999-12-31 23:59:59'"#);
 		// A datetime literal on a column of another type.
 		let f = filter(
 			r#"{"name":"d","field":"number","op":"lt","value":{"datetime":"2020-01-01T00:00:00Z"}}"#,
@@ -1578,6 +1603,12 @@ mod test {
 			r#"{"decimal":"0.00000000001"}"#,
 			r#"{"decimal":"abc"}"#,
 			r#"{"decimal":"1e"}"#,
+			// The exact parser reads plain notation only.
+			r#"{"decimal":"1e5"}"#,
+			// Past 28 places: rounded, these would read as 0 and 0.5, values
+			// within the limits that they do not name.
+			r#"{"decimal":"0.00000000000000000000000000001"}"#,
+			r#"{"decimal":"0.49999999999999999999999999996"}"#,
 			// A number is an f64 before it is a decimal.
 			r#"12.5"#,
 			r#""12.5""#,
@@ -1585,13 +1616,6 @@ mod test {
 			let json = format!(r#"{{"name":"p","field":"price","op":"gt","value":{bad}}}"#);
 			assert!(filter(&json).validate(&vp).is_err(), "{bad}");
 		}
-		// Literals render from the parsed value, not the text, so any spelling
-		// the parser takes reaches each engine in the engine's own form.
-		let f = filter(r#"{"name":"p","field":"price","op":"gt","value":{"decimal":"1e5"}}"#);
-		f.validate(&vp).unwrap();
-		assert_eq!(surreal(&f), "price > 100000dec");
-		assert_eq!(ansi(&f), r#""price" > 100000"#);
-		assert_eq!(redis(&f), "@f_price:[(100000 +inf]");
 		// The limits themselves are fine.
 		let f = filter(
 			r#"{"name":"p","field":"price","op":"gt","value":{"decimal":"12345.0123456789"}}"#,
@@ -1669,6 +1693,26 @@ mod test {
 		assert_eq!(surreal(&f), "(!(active = true OR price < 10dec))");
 		assert_eq!(ansi(&f), r#"(NOT ("active" = true OR "price" < 10))"#);
 		assert_eq!(redis(&f), "-((@f_active:{true} | @f_price:[-inf (10]))");
+
+		// A double negation selects what its inner predicate does.
+		let inner = r#"{"or":[
+			{"field":"active","op":"ne","value":true},
+			{"field":"price","op":"ne","value":{"decimal":"10"}}
+		]}"#;
+		let f = filter(&format!(r#"{{"name":"c","not":{{"not":{inner}}}}}"#));
+		let g = filter(&format!(r#"{{"name":"c",{}}}"#, &inner[1..inner.len() - 1]));
+		f.validate(&vp).unwrap();
+		for (active, price) in [(true, "10"), (true, "9"), (false, "10"), (false, "9")] {
+			assert_eq!(
+				f.matches(&r(active, price)).unwrap(),
+				g.matches(&r(active, price)).unwrap(),
+				"{active} {price}"
+			);
+		}
+		assert!(!f.matches(&r(true, "10")).unwrap());
+		assert_eq!(surreal(&f), "(!(!(active != true OR price != 10dec)))");
+		assert_eq!(ansi(&f), r#"(NOT (NOT ("active" != true OR "price" != 10)))"#);
+		assert_eq!(redis(&f), "-(-((-@f_active:{true} | -@f_price:[10 10])))");
 
 		// Every comparison is reachable, so every column gets mirrored and
 		// indexed.

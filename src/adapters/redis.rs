@@ -847,6 +847,37 @@ mod test {
 			.unwrap(),
 			"((@f_number:[-inf 50] | -(@f_status:{draft})))=>[KNN 10 @v $q AS score]"
 		);
+		// `ne` under `or` negates one term, inside the union's group.
+		assert_eq!(
+			redis_knn_query(
+				&spec(
+					FLAT,
+					r#"[{ "name": "c", "or": [
+						{ "field": "status", "op": "ne", "value": "draft" },
+						{ "field": "number", "op": "ne", "value": 50 }
+					] }]"#
+				),
+				&mirrored()
+			)
+			.unwrap(),
+			"((-@f_status:{draft} | -@f_number:[50 50]))=>[KNN 10 @v $q AS score]"
+		);
+		// Negation is rendered as written, not rewritten: a double negation
+		// keeps both groups.
+		assert_eq!(
+			redis_knn_query(
+				&spec(
+					FLAT,
+					r#"[{ "name": "c", "not": { "not": { "or": [
+						{ "field": "status", "op": "eq", "value": "draft" },
+						{ "field": "number", "op": "gt", "value": 50 }
+					] } } }]"#
+				),
+				&mirrored()
+			)
+			.unwrap(),
+			"(-(-((@f_status:{draft} | @f_number:[(50 +inf]))))=>[KNN 10 @v $q AS score]"
+		);
 	}
 
 	/// A predicate whose column was never mirrored must not render into a query
