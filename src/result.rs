@@ -16,11 +16,14 @@ use serde_json::Value;
 use std::fmt::{Display, Formatter};
 use std::process;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use sysinfo::{
 	DiskUsage, LoadAvg, Pid, Process, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
 };
 use tokio::task::JoinHandle;
+// The harness's clock, so a phase's duration is measured on the same one as
+// the window it ran in.
+use tokio::time::Instant;
 
 /// Static inputs echoed in JSON results for reproducibility (CLI snapshot).
 #[derive(Clone, Serialize)]
@@ -801,26 +804,30 @@ impl QueryFailures {
 #[derive(Serialize)]
 /// Histogram-backed latency stats plus resource usage for one benchmark phase.
 pub(crate) struct OperationResult {
+	// The latency figures below are `None`, serialised as `null`, for a vector
+	// scan whose every query failed: no latency was recorded, and the empty
+	// histogram's zeros would read as the fastest leg in any consumer of the
+	// JSON. Read them through the accessors and check `has_latency`.
 	/// Mean latency (microseconds, HDR histogram centroids).
-	mean: f64,
+	mean: Option<f64>,
 	/// Minimum observed latency (µs).
-	min: u64,
+	min: Option<u64>,
 	/// Maximum observed latency (µs).
-	max: u64,
+	max: Option<u64>,
 	/// 99th percentile latency (µs).
-	q99: u64,
+	q99: Option<u64>,
 	/// 95th percentile latency (µs).
-	q95: u64,
+	q95: Option<u64>,
 	/// 75th percentile latency (µs).
-	q75: u64,
+	q75: Option<u64>,
 	/// Median latency (µs).
-	q50: u64,
+	q50: Option<u64>,
 	/// 25th percentile latency (µs).
-	q25: u64,
+	q25: Option<u64>,
 	/// 1st percentile latency (µs).
-	q01: u64,
+	q01: Option<u64>,
 	/// Inter-quartile range (`q75 - q25`).
-	iqr: u64,
+	iqr: Option<u64>,
 	/// Throughput: `samples / elapsed_seconds`. For a vector scan with failed
 	/// queries, that is answered queries per second.
 	ops: f64,
@@ -908,6 +915,18 @@ impl OperationResult {
 	/// Attach the failed-query count of a vector scan.
 	pub(crate) fn with_query_failures(mut self, failures: Option<QueryFailures>) -> Self {
 		self.query_failures = failures;
+		if failures.is_some_and(|f| f.all_failed()) {
+			self.mean = None;
+			self.min = None;
+			self.max = None;
+			self.q99 = None;
+			self.q95 = None;
+			self.q75 = None;
+			self.q50 = None;
+			self.q25 = None;
+			self.q01 = None;
+			self.iqr = None;
+		}
 		self
 	}
 
@@ -936,15 +955,14 @@ impl OperationResult {
 	/// every query failed recorded no latency, and its zeros would read as an
 	/// impossibly fast leg.
 	pub(crate) fn has_latency(&self) -> bool {
-		!self.query_failures.is_some_and(|f| f.all_failed())
+		self.mean.is_some()
 	}
 
-	/// A latency cell in milliseconds, or `-` where [`Self::has_latency`] is false.
-	fn ms(&self, micros: f64) -> String {
-		if self.has_latency() {
-			format!("{:.2} ms", micros / 1000.0)
-		} else {
-			"-".to_string()
+	/// A latency cell in milliseconds, or `-` where no latency was recorded.
+	fn ms(micros: Option<f64>) -> String {
+		match micros {
+			Some(v) => format!("{:.2} ms", v / 1000.0),
+			None => "-".to_string(),
 		}
 	}
 
@@ -992,7 +1010,7 @@ impl OperationResult {
 	/// [`Self::build_returned`], which the phase's wall-clock total is not: that
 	/// also counts spawning the workers and stopping the resource monitor.
 	pub(crate) fn slowest(&self) -> Duration {
-		Duration::from_micros(self.max)
+		Duration::from_micros(self.max())
 	}
 
 	/// Selectivity cell for the summary table, or `-` for an unfiltered leg.
@@ -1081,16 +1099,16 @@ impl OperationResult {
 			filter_selectivity: None,
 			// Set by `with_build_returned` for index builds only.
 			build_returned: None,
-			mean: histogram.mean(),
-			min: histogram.min(),
-			max: histogram.max(),
-			q99: histogram.value_at_quantile(0.99),
-			q95: histogram.value_at_quantile(0.95),
-			q75,
-			q50: histogram.value_at_quantile(0.50),
-			q25,
-			q01: histogram.value_at_quantile(0.01),
-			iqr: q75 - q25,
+			mean: Some(histogram.mean()),
+			min: Some(histogram.min()),
+			max: Some(histogram.max()),
+			q99: Some(histogram.value_at_quantile(0.99)),
+			q95: Some(histogram.value_at_quantile(0.95)),
+			q75: Some(q75),
+			q50: Some(histogram.value_at_quantile(0.50)),
+			q25: Some(q25),
+			q01: Some(histogram.value_at_quantile(0.01)),
+			iqr: Some(q75 - q25),
 			ops,
 			elapsed,
 			cpu_usage,
@@ -1105,6 +1123,11 @@ impl OperationResult {
 			load_avg: System::load_average(),
 		}
 	}
+	/// Wall-clock duration of the whole phase.
+	pub(crate) fn elapsed(&self) -> Duration {
+		self.elapsed
+	}
+
 	/// Output the total time for this operation
 	pub(crate) fn total_time(&self) -> String {
 		format_duration(self.elapsed)
@@ -1130,11 +1153,11 @@ impl OperationResult {
 		vec![
 			name.to_string(),
 			format_duration(self.elapsed),
-			self.ms(self.mean),
-			self.ms(self.max as f64),
-			self.ms(self.q99 as f64),
-			self.ms(self.q95 as f64),
-			self.ms(self.min as f64),
+			Self::ms(self.mean),
+			Self::ms(self.max.map(|v| v as f64)),
+			Self::ms(self.q99.map(|v| v as f64)),
+			Self::ms(self.q95.map(|v| v as f64)),
+			Self::ms(self.min.map(|v| v as f64)),
 			self.recall_display(),
 			self.failure_display(),
 			self.selectivity_display(),
@@ -1181,16 +1204,16 @@ impl OperationResult {
 		vec![
 			name.to_string(),
 			format_duration(self.elapsed),
-			self.ms(self.mean),
-			self.ms(self.max as f64),
-			self.ms(self.q99 as f64),
-			self.ms(self.q95 as f64),
-			self.ms(self.q75 as f64),
-			self.ms(self.q50 as f64),
-			self.ms(self.q25 as f64),
-			self.ms(self.q01 as f64),
-			self.ms(self.min as f64),
-			self.ms(self.iqr as f64),
+			Self::ms(self.mean),
+			Self::ms(self.max.map(|v| v as f64)),
+			Self::ms(self.q99.map(|v| v as f64)),
+			Self::ms(self.q95.map(|v| v as f64)),
+			Self::ms(self.q75.map(|v| v as f64)),
+			Self::ms(self.q50.map(|v| v as f64)),
+			Self::ms(self.q25.map(|v| v as f64)),
+			Self::ms(self.q01.map(|v| v as f64)),
+			Self::ms(self.min.map(|v| v as f64)),
+			Self::ms(self.iqr.map(|v| v as f64)),
 			self.recall.map_or_else(|| "-".to_string(), |r| format!("{:.4}", r.mean)),
 			self.recall.map_or_else(|| "-".to_string(), |r| format!("{:.4}", r.p5)),
 			self.recall.map_or_else(|| "-".to_string(), |r| format!("{:.4}", r.min)),
@@ -1237,49 +1260,52 @@ impl OperationResult {
 		}
 	}
 
+	// The latency accessors read 0 for a leg with no latency recorded, so a
+	// caller that draws or compares latency checks `has_latency` first.
+
 	/// Get the mean duration
 	pub(crate) fn mean(&self) -> f64 {
-		self.mean
+		self.mean.unwrap_or(0.0)
 	}
 
 	/// Get the minimum duration
 	pub(crate) fn min(&self) -> u64 {
-		self.min
+		self.min.unwrap_or(0)
 	}
 
 	/// Get the maximum duration
 	pub(crate) fn max(&self) -> u64 {
-		self.max
+		self.max.unwrap_or(0)
 	}
 
 	/// Get the 99th percentile duration
 	pub(crate) fn q99(&self) -> u64 {
-		self.q99
+		self.q99.unwrap_or(0)
 	}
 
 	/// Get the 95th percentile duration
 	pub(crate) fn q95(&self) -> u64 {
-		self.q95
+		self.q95.unwrap_or(0)
 	}
 
 	/// Get the 75th percentile duration
 	pub(crate) fn q75(&self) -> u64 {
-		self.q75
+		self.q75.unwrap_or(0)
 	}
 
 	/// Get the 50th percentile duration
 	pub(crate) fn q50(&self) -> u64 {
-		self.q50
+		self.q50.unwrap_or(0)
 	}
 
 	/// Get the 25th percentile duration
 	pub(crate) fn q25(&self) -> u64 {
-		self.q25
+		self.q25.unwrap_or(0)
 	}
 
 	/// Get the 1st percentile duration
 	pub(crate) fn q01(&self) -> u64 {
-		self.q01
+		self.q01.unwrap_or(0)
 	}
 
 	/// Get the CPU usage
@@ -1446,5 +1472,19 @@ mod tests {
 		assert_eq!(all.ops(), 0.0);
 		assert!(all.attempted_ops() > 0.0);
 		assert!(!all.has_latency());
+	}
+
+	/// A leg whose every query failed writes its latency as null in the JSON,
+	/// not the empty histogram's zeros, which a consumer would read as 0 µs.
+	#[tokio::test]
+	async fn a_leg_with_no_latency_serialises_it_as_null() {
+		let json = serde_json::to_value(vector_result(10, 0)).unwrap();
+		for name in ["mean", "min", "max", "q99", "q95", "q75", "q50", "q25", "q01", "iqr"] {
+			assert!(json[name].is_null(), "{name} = {}", json[name]);
+		}
+		assert_eq!(json["ops"], 0.0, "throughput is a real zero");
+		let json = serde_json::to_value(vector_result(1, 9)).unwrap();
+		assert!(json["mean"].as_f64().is_some_and(|v| v >= 2000.0), "{}", json["mean"]);
+		assert!(json["q99"].as_u64().is_some_and(|v| v >= 2000), "{}", json["q99"]);
 	}
 }

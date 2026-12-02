@@ -440,13 +440,20 @@ impl Benchmark {
 			// one.
 			let mut recent: VecDeque<Duration> =
 				VecDeque::with_capacity(VECTOR_WARMUP_PLATEAU_SPAN);
-			// Queries sent, answered or not. The ceiling bounds this, so an
-			// index that fails every query stops at the ceiling rather than
-			// spending the whole time budget.
+			// Queries sent, answered or not; this picks the next query.
 			let mut q = 0u32;
+			// Answered queries, which the ceiling bounds. Failed ones do not
+			// count toward it: the plateau check needs a span of windows of
+			// answers, and at an 80% failure rate a ceiling on queries sent
+			// would run out before it could see one.
 			let mut answered_total = 0u32;
+			// Failed queries, which bound only an index that has answered
+			// nothing: it stops at the ceiling rather than spending the whole
+			// time budget. One that answers some is bounded by the budget.
+			let mut failed = 0u32;
 			let mut plateaued = false;
-			while started.elapsed() <= self.vector_warmup_budget && q < ceiling {
+			let mut never_answered = false;
+			while started.elapsed() <= self.vector_warmup_budget && answered_total < ceiling {
 				// Time a whole window rather than single queries: while an index
 				// is warming its latency is *falling*, and once warm it is flat.
 				// Comparing windows detects that transition, where comparing
@@ -461,11 +468,12 @@ impl Benchmark {
 				let mut answered = 0u32;
 				let mut budget_spent = false;
 				// The ceiling is checked between windows, so a window that has
-				// started finishes, as it always has. Only one that keeps
-				// failing is cut off, a window's worth of queries past it.
-				while answered < VECTOR_WARMUP_WINDOW
-					&& q < ceiling.saturating_add(VECTOR_WARMUP_WINDOW)
-				{
+				// started finishes, as it always has.
+				while answered < VECTOR_WARMUP_WINDOW {
+					if answered_total == 0 && answered == 0 && failed >= ceiling {
+						never_answered = true;
+						break;
+					}
 					// Bound each query by what is left of the budget. The loop
 					// condition above only runs between windows, so without
 					// this a single stalled call ignores
@@ -484,7 +492,7 @@ impl Benchmark {
 						// the timed run, and is no reason to stop warming: a
 						// DiskANN graph fails most often on its first queries,
 						// so stopping here would time a cold index.
-						Ok(Err(e)) if is_query_failure(&e) => {}
+						Ok(Err(e)) if is_query_failure(&e) => failed += 1,
 						// An engine that cannot serve this scan fails the same
 						// way in the timed run, which is where it belongs in
 						// the output.
@@ -501,9 +509,9 @@ impl Benchmark {
 					q += 1;
 				}
 				answered_total += answered;
-				// Stopped on the budget or the ceiling with a window part full:
-				// too little evidence to compare.
-				if budget_spent || answered < VECTOR_WARMUP_WINDOW {
+				// Stopped on the budget, or on an index that answers nothing,
+				// with a window part full: too little evidence to compare.
+				if budget_spent || never_answered {
 					break;
 				}
 				// Stop once a window is no real improvement on the one a whole
@@ -520,13 +528,15 @@ impl Benchmark {
 				}
 				recent.push_back(window);
 			}
-			if q > 0 && answered_total == 0 {
+			if never_answered {
 				all_failed = true;
 			} else if !plateaued {
 				truncated = true;
 			}
 		}
 		let waited = started.elapsed();
+		// Each is reported on its own: with several clients, one that never
+		// got an answer says nothing about whether another settled.
 		if all_failed {
 			// Not a cold index but a failing one: there was no latency to
 			// settle, and the timed leg reports the failure rate.
@@ -536,7 +546,8 @@ impl Benchmark {
 				 that fail.",
 				format_duration(waited)
 			));
-		} else if truncated {
+		}
+		if truncated {
 			// A truncated warm-up leaves the index cold, and a cold index is
 			// both slower and — because it answers by a different path — more
 			// accurate. Reporting that silently is how this went unnoticed for
@@ -550,7 +561,7 @@ impl Benchmark {
 				 --vector-warmup-seconds until this line stops appearing.",
 				format_duration(waited)
 			));
-		} else if waited > Duration::from_millis(500) {
+		} else if !all_failed && waited > Duration::from_millis(500) {
 			self.bench_ui
 				.println_muted(&format!("Warmed the vector index in {}", format_duration(waited)));
 		}
@@ -3052,15 +3063,25 @@ mod test {
 	struct Flaky {
 		every: u32,
 		how: Failure,
+		/// Answer every `every`-th query and fail the rest, instead.
+		inverted: bool,
+		/// How long each query takes, answered or failed.
+		delay: Duration,
 		calls: AtomicU32,
 		answered: AtomicU32,
 	}
 
 	impl Flaky {
 		fn new(every: u32, how: Failure) -> Arc<Self> {
+			Self::with(every, how, false, Duration::ZERO)
+		}
+
+		fn with(every: u32, how: Failure, inverted: bool, delay: Duration) -> Arc<Self> {
 			Arc::new(Self {
 				every,
 				how,
+				inverted,
+				delay,
 				calls: AtomicU32::new(0),
 				answered: AtomicU32::new(0),
 			})
@@ -3100,7 +3121,15 @@ mod test {
 			_: ScanContext,
 		) -> Result<Vec<KnnKey>> {
 			let n = self.calls.fetch_add(1, Ordering::Relaxed);
-			if self.every == 0 || !n.is_multiple_of(self.every) {
+			if !self.delay.is_zero() {
+				tokio::time::sleep(self.delay).await;
+			}
+			let fails = if self.inverted {
+				!n.is_multiple_of(self.every)
+			} else {
+				self.every != 0 && n.is_multiple_of(self.every)
+			};
+			if !fails {
 				self.answered.fetch_add(1, Ordering::Relaxed);
 				return Ok(Vec::new());
 			}
@@ -3237,15 +3266,71 @@ mod test {
 	}
 
 	/// An index that fails every query has no latency to settle. Warm-up stops
-	/// a window past the query ceiling instead of spending the whole time
-	/// budget on it.
+	/// at the query ceiling instead of spending the whole time budget on it.
 	#[tokio::test]
 	async fn warm_up_on_an_index_that_fails_every_query_stops_at_the_ceiling() {
 		let client = Flaky::new(1, Failure::Query);
 		warm(&client).await;
-		let ceiling = super::VECTOR_WARMUP_MIN_QUERIES + super::VECTOR_WARMUP_WINDOW;
-		assert_eq!(client.calls.load(Ordering::Relaxed), ceiling);
+		assert_eq!(client.calls.load(Ordering::Relaxed), super::VECTOR_WARMUP_MIN_QUERIES);
 		assert_eq!(client.answered.load(Ordering::Relaxed), 0);
+	}
+
+	/// The ceiling counts answers. At an 80% failure rate, a ceiling on
+	/// queries sent (500 here) would leave 100 answers, short of the span of
+	/// windows the plateau check needs, and every such leg would be reported
+	/// as a cold index.
+	#[tokio::test]
+	async fn warm_up_ceiling_counts_answers_not_queries_sent() {
+		let client = Flaky::with(5, Failure::Query, true, Duration::ZERO);
+		warm(&client).await;
+		let answered = client.answered.load(Ordering::Relaxed);
+		let least = super::VECTOR_WARMUP_WINDOW * (VECTOR_WARMUP_PLATEAU_SPAN as u32 + 1);
+		assert!(answered >= least, "stopped after {answered} answered queries, below {least}");
+		assert!(answered <= super::VECTOR_WARMUP_MIN_QUERIES + super::VECTOR_WARMUP_WINDOW);
+	}
+
+	/// A timed window is sized on the queries it starts, answered or not. Sized
+	/// on answers, a leg failing half its queries would get half the budget and
+	/// close its window at about three quarters of its length.
+	///
+	/// On a paused clock, so the result is exact rather than at the mercy of a
+	/// loaded machine: each query takes 2ms of virtual time, the warm-up runs
+	/// 75 of them, and a window sized on them runs its 300ms, 150 queries.
+	#[tokio::test(start_paused = true)]
+	async fn a_timed_window_with_failing_queries_runs_its_full_length() {
+		let measure = ms(300);
+		let window = Window {
+			warmup: ms(150),
+			measure,
+			min: 1,
+			max: 1_000_000,
+			ramp: 0,
+		};
+		let client = Flaky::with(2, Failure::Query, false, ms(2));
+		let kp = KeyProvider::new(KeyType::Integer, false);
+		let vp = ValueProvider::new(r#"{ "e": "vector:8" }"#).expect("template parses");
+		let result = bench(60)
+			.run_operation::<Flaky, DefaultDialect>(
+				std::slice::from_ref(&client),
+				vector_scan(),
+				kp,
+				vp,
+				Iterations::Timed(window),
+				1,
+			)
+			.await
+			.unwrap()
+			.expect("a failing leg is not a skip");
+		let f = result.query_failures().expect("a vector scan reports failures");
+		assert!(f.failed > 0 && f.failed < f.attempted, "{f:?}");
+		// Sized on answers, the budget would be 113 queries and the window
+		// would close at about 226ms.
+		assert!(f.attempted >= 145, "window closed after {} queries: {f:?}", f.attempted);
+		assert!(
+			result.elapsed() >= measure,
+			"window closed after {:?} of {measure:?}",
+			result.elapsed()
+		);
 	}
 
 	/// Failed queries do not fill a warm-up window. If they did, half of each

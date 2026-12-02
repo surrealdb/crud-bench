@@ -1065,10 +1065,13 @@
     if (metric === "failure_rate") {
       return typeof op.query_failures?.rate === "number" ? op.query_failures.rate * 100 : null;
     }
-    // A leg whose every query failed recorded no latency; its zeros would
-    // read as the fastest leg on the page.
-    if (allQueriesFailed(op)) return null;
+    // Throughput is a real zero for a leg whose every query failed, and the
+    // drop to it is a regression the deltas and alerts must see.
     if (metric === "ops") return typeof op.ops === "number" ? op.ops : null;
+    // Latency and recall were not recorded at all. Results written since
+    // #282 carry null; older files carry zeros, which would read as the
+    // fastest leg on the page.
+    if (allQueriesFailed(op)) return null;
     if (metric === "mean") return typeof op.mean === "number" ? op.mean : null;
     if (metric === "q99") return typeof op.q99 === "number" ? op.q99 : Number(op.q99);
     // Recall is present only on vector scans, and only when the run had a
@@ -2032,7 +2035,11 @@
             const unit =
               metric === "ops" ? " ops" : metric.startsWith("recall") ? "" : metric === "failure_rate" ? "%" : " µs";
             const show = val != null && typeof val === "number" ? val + unit : "—";
-            return `${show}\n\n${full}`;
+            // Latency and recall cover only the answered queries, so say how
+            // many were not.
+            const op = okRuns[tooltipOpts.seriesIndex]?.flattened.byKey.get(catKeys[idx])?.op ?? null;
+            const note = failureNote(op);
+            return `${show}${note ? `\n${note}` : ""}\n\n${full}`;
           },
         },
       },
@@ -2303,6 +2310,7 @@
             const y = pt.y;
             const rn = escapeHtml(run ? run.displayLabel : `Series ${si}`);
             const kHtml = escapeHtml(testKey ?? "");
+            const fNote = failureNote(run?.flattened.byKey.get(testKey)?.op ?? null);
             const line = (label, v) =>
               `<div style="margin-left:10px">${label}: ${(v / 1000).toFixed(3)} ms <span style="opacity:0.75">(${Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 })} µs)</span></div>`;
             return (
@@ -2315,6 +2323,9 @@
               line("Median", y[2]) +
               line("Q3", y[3]) +
               line("Max", y[4]) +
+              (fNote
+                ? `<div style="margin-top:6px;color:var(--sd-fail);font-weight:600">${escapeHtml(fNote)}</div>`
+                : "") +
               `</div>`
             );
           },
