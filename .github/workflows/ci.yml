@@ -168,6 +168,9 @@ jobs:
   build:
     name: Build crud-bench (${{ matrix.name }})
     strategy:
+      # A leg that loses its spot runner must not cancel the other leg, so the
+      # re-run repeats only the lost leg.
+      fail-fast: false
       matrix:
         include:
           # writer-runner is the GitHub-hosted runner a push to main builds the
