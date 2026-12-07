@@ -7,8 +7,8 @@ use crate::dialect::Dialect;
 use crate::engine::{BenchmarkClient, BenchmarkEngine, KnnKey, ScanContext};
 use crate::keyprovider::KeyProvider;
 use crate::result::{
-	BenchmarkMetadata, BenchmarkResult, OperationMetric, OperationResult, ScanResult, ScanRun,
-	ScanWorkload, writes_ratio_percent,
+	BenchmarkMetadata, BenchmarkResult, OperationMetric, OperationResult, QueryFailures,
+	ScanResult, ScanRun, ScanWorkload, writes_ratio_percent,
 };
 use crate::reuse::RunMode;
 use crate::system::SystemInfo;
@@ -111,9 +111,10 @@ impl Iterations {
 	fn reported(&self, runs: &[ScanRun]) -> u32 {
 		match self {
 			Self::Fixed(n) => *n,
+			// Attempts, not answers: a leg that failed queries still ran them.
 			Self::Timed(_) => runs
 				.iter()
-				.filter_map(|r| r.result.as_ref().map(OperationResult::samples))
+				.filter_map(|r| r.result.as_ref().map(OperationResult::attempted))
 				.max()
 				.unwrap_or(0),
 		}
@@ -157,6 +158,45 @@ impl Iterations {
 
 /// Error string returned by adapters to mark an operation as unsupported (skipped, not fatal).
 pub(crate) const NOT_SUPPORTED_ERROR: &str = "NotSupported";
+
+/// Error an adapter returns when the engine accepted a vector query and then
+/// failed to answer it, as a DiskANN index that fails a share of its searches
+/// does.
+///
+/// This is not [`NOT_SUPPORTED_ERROR`]. A skip says the engine cannot run the
+/// leg at all and renders as a blank row; a failed query is a measurement. The
+/// harness counts these per leg, keeps the leg running, and reports the share
+/// that failed beside latency and recall, which are both taken over the
+/// queries that succeeded.
+#[derive(Debug)]
+pub(crate) struct QueryFailed(pub(crate) String);
+
+impl Display for QueryFailed {
+	fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+		write!(f, "query failed: {}", self.0)
+	}
+}
+
+impl std::error::Error for QueryFailed {}
+
+/// Whether `e` is a [`QueryFailed`], at any depth of added context.
+pub(crate) fn is_query_failure(e: &anyhow::Error) -> bool {
+	e.downcast_ref::<QueryFailed>().is_some()
+}
+
+/// What one worker measured over its share of a phase.
+struct WorkerOutcome {
+	/// Latency of every sample that succeeded.
+	histogram: Histogram<u64>,
+	/// Recall of every vector query that succeeded and had an answer key.
+	recall: RecallTally,
+	/// Vector queries the engine accepted and failed to answer.
+	failed: u32,
+	/// What the engine said about the first of them.
+	first_failure: Option<String>,
+	/// When an index build's own call returned; set by builds only.
+	build_returned: Option<Duration>,
+}
 
 /// Query set for a vector-search scan, indexed by sample number with simple
 /// modulo wrap-around. Memory cost is constant in `count`, independent of the
@@ -391,23 +431,49 @@ impl Benchmark {
 		let ceiling = (self.samples / VECTOR_WARMUP_ROWS_PER_QUERY).max(VECTOR_WARMUP_MIN_QUERIES);
 		// Set when a client stopped on a limit rather than on a settled rate.
 		let mut truncated = false;
+		// Set when every warm-up query a client sent failed, so there was no
+		// rate to settle.
+		let mut all_failed = false;
 		for client in clients.iter() {
 			// Recent window durations, oldest first, capped at the span. The
 			// plateau test compares against the far end of this, not the near
 			// one.
 			let mut recent: VecDeque<Duration> =
 				VecDeque::with_capacity(VECTOR_WARMUP_PLATEAU_SPAN);
+			// Queries sent, answered or not; this picks the next query.
 			let mut q = 0u32;
+			// Answered queries, which the ceiling bounds. Failed ones do not
+			// count toward it: the plateau check needs a span of windows of
+			// answers, and at an 80% failure rate a ceiling on queries sent
+			// would run out before it could see one.
+			let mut answered_total = 0u32;
+			// Failed queries, which bound only an index that has answered
+			// nothing: it stops at the ceiling rather than spending the whole
+			// time budget. One that answers some is bounded by the budget.
+			let mut failed = 0u32;
 			let mut plateaued = false;
-			while started.elapsed() <= self.vector_warmup_budget && q < ceiling {
+			let mut never_answered = false;
+			while started.elapsed() <= self.vector_warmup_budget && answered_total < ceiling {
 				// Time a whole window rather than single queries: while an index
 				// is warming its latency is *falling*, and once warm it is flat.
 				// Comparing windows detects that transition, where comparing
 				// single queries to the fastest so far does not — a uniformly
 				// slow cold index looks perfectly steady.
-				let window = Instant::now();
+				//
+				// A window is `VECTOR_WARMUP_WINDOW` *answered* queries, timed
+				// by those queries alone. A failed query is often far faster
+				// than an answer, so counting it would make a window of mostly
+				// failures look quick and could call a cold index settled.
+				let mut window = Duration::ZERO;
+				let mut answered = 0u32;
 				let mut budget_spent = false;
-				for _ in 0..VECTOR_WARMUP_WINDOW {
+				// The ceiling is checked between windows, so a window that has
+				// started finishes, as it always has.
+				while answered < VECTOR_WARMUP_WINDOW {
+					if answered_total == 0 && answered == 0 && failed >= ceiling {
+						never_answered = true;
+						break;
+					}
 					// Bound each query by what is left of the budget. The loop
 					// condition above only runs between windows, so without
 					// this a single stalled call ignores
@@ -419,8 +485,14 @@ impl Benchmark {
 						budget_spent = true;
 						break;
 					}
+					let sent = Instant::now();
 					match timeout(left, client.scan_vector(scan, query_set.pick(q), kp, ctx)).await
 					{
+						// A query the engine accepted and failed is counted in
+						// the timed run, and is no reason to stop warming: a
+						// DiskANN graph fails most often on its first queries,
+						// so stopping here would time a cold index.
+						Ok(Err(e)) if is_query_failure(&e) => failed += 1,
 						// An engine that cannot serve this scan fails the same
 						// way in the timed run, which is where it belongs in
 						// the output.
@@ -429,14 +501,19 @@ impl Benchmark {
 							budget_spent = true;
 							break;
 						}
-						Ok(Ok(_)) => {}
+						Ok(Ok(_)) => {
+							window += sent.elapsed();
+							answered += 1;
+						}
 					}
 					q += 1;
 				}
-				if budget_spent {
+				answered_total += answered;
+				// Stopped on the budget, or on an index that answers nothing,
+				// with a window part full: too little evidence to compare.
+				if budget_spent || never_answered {
 					break;
 				}
-				let window = window.elapsed();
 				// Stop once a window is no real improvement on the one a whole
 				// span back. An index that was already warm trips this as soon
 				// as the span fills, so a later sweep leg pays the span and no
@@ -451,11 +528,25 @@ impl Benchmark {
 				}
 				recent.push_back(window);
 			}
-			if !plateaued {
+			if never_answered {
+				all_failed = true;
+			} else if !plateaued {
 				truncated = true;
 			}
 		}
 		let waited = started.elapsed();
+		// Each is reported on its own: with several clients, one that never
+		// got an answer says nothing about whether another settled.
+		if all_failed {
+			// Not a cold index but a failing one: there was no latency to
+			// settle, and the timed leg reports the failure rate.
+			self.bench_ui.println_muted(&format!(
+				"Warm-up stopped after {}: every warm-up query on at least one client failed, so \
+				 there was no latency to settle. The next leg reports the share of its queries \
+				 that fail.",
+				format_duration(waited)
+			));
+		}
 		if truncated {
 			// A truncated warm-up leaves the index cold, and a cold index is
 			// both slower and — because it answers by a different path — more
@@ -470,7 +561,7 @@ impl Benchmark {
 				 --vector-warmup-seconds until this line stops appearing.",
 				format_duration(waited)
 			));
-		} else if waited > Duration::from_millis(500) {
+		} else if !all_failed && waited > Duration::from_millis(500) {
 			self.bench_ui
 				.println_muted(&format!("Warmed the vector index in {}", format_duration(waited)));
 		}
@@ -1633,9 +1724,12 @@ impl Benchmark {
 				return Ok(None);
 			};
 			// The measured window starts no more samples than the warm-up's
-			// throughput says it can finish.
+			// throughput says it can finish. Failed queries are samples the
+			// window claims too, so the budget counts them: sized on answered
+			// queries alone, a leg failing half its queries would close its
+			// window at three quarters of its length.
 			iterations = Iterations::Timed(Window {
-				max: window.budget(warmed.ops()),
+				max: window.budget(warmed.attempted_ops()),
 				..window
 			});
 		}
@@ -1780,15 +1874,19 @@ impl Benchmark {
 		// Wait for the threads to complete, aborting the remaining tasks on the first failure.
 		let mut global_histogram = Histogram::new(3)?;
 		let mut global_recall = RecallTally::default();
+		let mut global_failed: u32 = 0;
+		let mut global_first_failure: Option<String> = None;
 		let mut global_build_returned: Option<Duration> = None;
 		let mut timed_out = false;
 		loop {
 			tokio::select! {
 				result = tasks.join_next() => {
 					match result {
-						Some(Ok(Ok(Some((histogram, recall, build_returned))))) => {
+						Some(Ok(Ok(Some(WorkerOutcome { histogram, recall, failed, first_failure, build_returned })))) => {
 							global_histogram.add(histogram)?;
 							global_recall.merge(recall);
+							global_failed += failed;
+							global_first_failure = global_first_failure.or(first_failure);
 							// Only a build sets this, as one sample on one worker, so
 							// taking the larger just picks the one that exists.
 							global_build_returned = global_build_returned.max(build_returned);
@@ -1845,9 +1943,14 @@ impl Benchmark {
 		if error.load(Ordering::Relaxed) {
 			bail!("Task failure");
 		}
+		// Only a vector scan counts failed queries, so only one reports them:
+		// a zero there is a measurement, where on any other row it would not be.
+		let failures = matches!(operation, BenchmarkOperation::VectorScan(..))
+			.then(|| QueryFailures::new(global_failed, global_histogram.len()));
 		// Histogram + sysinfo snapshots → OperationResult; then print phase timing line
 		let result = OperationResult::new(metric, global_histogram)
 			.with_recall(global_recall.summarise())
+			.with_query_failures(failures)
 			.with_build_returned(global_build_returned);
 		if quiet {
 			return Ok((!skip.load(Ordering::Relaxed)).then_some(result));
@@ -1859,6 +1962,15 @@ impl Benchmark {
 			}
 			BenchmarkOperation::VectorScan(_, ctx, _) => {
 				self.bench_ui.println_took_scan(scan_context_slug(*ctx), None, &took);
+				if let Some(f) = result.query_failures().filter(|f| f.failed > 0) {
+					self.bench_ui.println_muted(&format!(
+						"  {} of {} queries failed ({}); latency and recall cover the rest. First: {}",
+						f.failed,
+						f.attempted,
+						f.rate_display(),
+						global_first_failure.as_deref().unwrap_or("-")
+					));
+				}
 			}
 			BenchmarkOperation::ScanWithWrites(_, ctx, spec) => {
 				self.bench_ui.println_took_scan(
@@ -1933,13 +2045,18 @@ impl Benchmark {
 		// until the index is queryable against what is left of it.
 		operation_timeout: Duration,
 		(mut kp, mut vp, progress): (KeyProvider, ValueProvider, Option<Arc<ProgressBar>>),
-	) -> Result<(Histogram<u64>, RecallTally, Option<Duration>)>
+	) -> Result<WorkerOutcome>
 	where
 		C: BenchmarkClient,
 		D: Dialect,
 	{
 		let mut histogram = Histogram::new(3)?;
 		let mut tally = RecallTally::default();
+		// Queries the engine accepted and failed to answer. Kept out of the
+		// histogram and the recall tally, so both describe the queries that
+		// succeeded and this says how many did not.
+		let mut failed: u32 = 0;
+		let mut first_failure: Option<String> = None;
 		// When an index build's own call returned, measured from the start of
 		// the timed build. The build is timed until the index is queryable, so
 		// this is the only place the split survives. Set by build operations
@@ -1976,6 +2093,8 @@ impl Benchmark {
 			// KNN hits, kept so recall can be scored after the latency is
 			// recorded rather than inside the measured window.
 			let mut scored: Option<(usize, Vec<KnnKey>)> = None;
+			// Set when this sample was a query the engine failed to answer.
+			let mut failure: Option<anyhow::Error> = None;
 			// Pre-generate payloads and query parameters outside the timed window
 			// so that client-side generation CPU and memory allocations are not
 			// attributed to the datastore's measured latency.
@@ -2012,9 +2131,17 @@ impl Benchmark {
 				BenchmarkOperation::Scan(s, ctx) => client.scan(s, &kp, *ctx).await,
 				BenchmarkOperation::VectorScan(s, ctx, _) => {
 					let (q, q_idx) = vec_query.expect("vector query pre-picked");
-					let hits = client.scan_vector(s, q, &kp, *ctx).await?;
-					scored = Some((q_idx, hits));
-					Ok(())
+					match client.scan_vector(s, q, &kp, *ctx).await {
+						Ok(hits) => {
+							scored = Some((q_idx, hits));
+							Ok(())
+						}
+						Err(e) if is_query_failure(&e) => {
+							failure = Some(e);
+							Ok(())
+						}
+						Err(e) => Err(e),
+					}
 				}
 				BenchmarkOperation::ScanWithWrites(scan, ctx, spec) => {
 					workloads::run_scan_with_writes(
@@ -2078,6 +2205,17 @@ impl Benchmark {
 				// A ramping window admits by completions, so it always counts them.
 				complete.fetch_add(1, Ordering::Relaxed);
 			}
+			// A failed query has no latency worth reporting and nothing to
+			// score. Counted once completions are, so a ramping window still
+			// admits the next sample.
+			if let Some(e) = failure {
+				// The first message says what went wrong; after that the
+				// count is what matters, and at a 10% failure rate one line
+				// per query would bury the run's output.
+				first_failure.get_or_insert_with(|| format!("{e:#}"));
+				failed += 1;
+				continue;
+			}
 			histogram.record(time.elapsed().as_micros() as u64)?;
 			// Scoring happens strictly after the latency is banked, so recall
 			// never inflates the number it is reported beside.
@@ -2090,7 +2228,13 @@ impl Benchmark {
 				tally.record(value);
 			}
 		}
-		Ok((histogram, tally, build_returned))
+		Ok(WorkerOutcome {
+			histogram,
+			recall: tally,
+			failed,
+			first_failure,
+			build_returned,
+		})
 	}
 }
 
@@ -2443,18 +2587,23 @@ fn progress_short_label(operation: &BenchmarkOperation) -> String {
 #[cfg(test)]
 mod test {
 	use super::{
-		Benchmark, BenchmarkOperation, Iterations, QUERYABLE_DEADLINE_MARGIN,
-		VECTOR_WARMUP_PLATEAU_SPAN, Window, warmup_has_plateaued,
+		Benchmark, BenchmarkOperation, Iterations, NOT_SUPPORTED_ERROR, QUERYABLE_DEADLINE_MARGIN,
+		QueryFailed, VECTOR_WARMUP_PLATEAU_SPAN, VectorQuerySet, Window, is_query_failure,
+		warmup_has_plateaued,
 	};
 	use crate::dialect::DefaultDialect;
 	use crate::engine::BenchmarkClient;
+	use crate::engine::{KnnKey, ScanContext};
 	use crate::keyprovider::KeyProvider;
 	use crate::value::BenchValue;
 	use crate::valueprovider::ValueProvider;
+	use crate::vectorgt::{GroundTruth, Neighbour};
 	use crate::{Args, Index, KeyType, VectorQuerySpec};
+	use anyhow::Context;
 	use anyhow::Result;
 	use clap::Parser;
 	use std::collections::VecDeque;
+	use std::sync::atomic::{AtomicU32, Ordering};
 	use std::sync::{Arc, Mutex};
 	use std::time::Duration;
 	use tokio::time::Instant;
@@ -2892,5 +3041,317 @@ mod test {
 		let msg = format!("{err:#}");
 		assert!(msg.contains("--operation-timeout"), "{msg}");
 		assert!(msg.contains("queryable"), "{msg}");
+	}
+
+	// ------------------------------------------------------------------
+	// Failed vector queries
+	// ------------------------------------------------------------------
+
+	/// How [`Flaky`] answers a query it does not answer correctly.
+	#[derive(Clone, Copy)]
+	enum Failure {
+		/// The engine accepted the query and failed it, as DiskANN does.
+		Query,
+		/// The engine cannot run this scan at all.
+		Unsupported,
+		/// Something else went wrong.
+		Other,
+	}
+
+	/// A vector engine that fails every `every`-th query, counting from the
+	/// first, and answers the rest with no hits. `every = 0` never fails.
+	struct Flaky {
+		every: u32,
+		how: Failure,
+		/// Answer every `every`-th query and fail the rest, instead.
+		inverted: bool,
+		/// How long each query takes, answered or failed.
+		delay: Duration,
+		calls: AtomicU32,
+		answered: AtomicU32,
+	}
+
+	impl Flaky {
+		fn new(every: u32, how: Failure) -> Arc<Self> {
+			Self::with(every, how, false, Duration::ZERO)
+		}
+
+		fn with(every: u32, how: Failure, inverted: bool, delay: Duration) -> Arc<Self> {
+			Arc::new(Self {
+				every,
+				how,
+				inverted,
+				delay,
+				calls: AtomicU32::new(0),
+				answered: AtomicU32::new(0),
+			})
+		}
+	}
+
+	impl BenchmarkClient for Flaky {
+		type ReadRow = BenchValue;
+		async fn create_u32(&self, _: u32, _: BenchValue) -> Result<()> {
+			Ok(())
+		}
+		async fn create_string(&self, _: String, _: BenchValue) -> Result<()> {
+			Ok(())
+		}
+		async fn read_u32(&self, _: u32) -> Result<BenchValue> {
+			Ok(BenchValue::Null)
+		}
+		async fn read_string(&self, _: String) -> Result<BenchValue> {
+			Ok(BenchValue::Null)
+		}
+		async fn update_u32(&self, _: u32, _: BenchValue) -> Result<()> {
+			Ok(())
+		}
+		async fn update_string(&self, _: String, _: BenchValue) -> Result<()> {
+			Ok(())
+		}
+		async fn delete_u32(&self, _: u32) -> Result<()> {
+			Ok(())
+		}
+		async fn delete_string(&self, _: String) -> Result<()> {
+			Ok(())
+		}
+		async fn scan_vector_u32(
+			&self,
+			_: &crate::Scan,
+			_: &[f32],
+			_: ScanContext,
+		) -> Result<Vec<KnnKey>> {
+			let n = self.calls.fetch_add(1, Ordering::Relaxed);
+			if !self.delay.is_zero() {
+				tokio::time::sleep(self.delay).await;
+			}
+			let fails = if self.inverted {
+				!n.is_multiple_of(self.every)
+			} else {
+				self.every != 0 && n.is_multiple_of(self.every)
+			};
+			if !fails {
+				self.answered.fetch_add(1, Ordering::Relaxed);
+				return Ok(Vec::new());
+			}
+			match self.how {
+				// Context on top, as an adapter or the engine layer may add.
+				Failure::Query => {
+					Err(anyhow::Error::new(QueryFailed("DiskANN KNN search failed".to_string())))
+						.context("knn scan")
+				}
+				Failure::Unsupported => anyhow::bail!(NOT_SUPPORTED_ERROR),
+				Failure::Other => anyhow::bail!("connection reset"),
+			}
+		}
+	}
+
+	/// A vector scan of `queries` samples over a one-query set whose answer
+	/// key holds one neighbour, so every answered query is scored.
+	fn vector_scan() -> BenchmarkOperation {
+		let scan: crate::Scan = serde_json::from_value(serde_json::json!({
+			"id": "knn",
+			"name": "knn",
+			"vector_query": { "field": "e", "top_k": 1, "distance": "euclidean",
+				"index_strategy": { "kind": "diskann", "degree": 64, "l_build": 100,
+					"alpha": 1.2, "l_search": 50 } },
+		}))
+		.expect("scan parses");
+		let gt = GroundTruth {
+			neighbours: vec![vec![Neighbour {
+				sample: 0,
+				distance: 0.0,
+			}]],
+			corpus_len: 1,
+			scanned: 1,
+		};
+		let kp = KeyProvider::new(KeyType::Integer, false);
+		let answers = crate::vectorgt::build_answers(&gt, &kp, 1, 0.0).expect("answers build");
+		let qs = VectorQuerySet {
+			queries: Arc::new(vec![vec![0.0; 8]]),
+			ground_truth: None,
+			accept: Some(Arc::new(answers)),
+			selectivity: None,
+		};
+		BenchmarkOperation::VectorScan(scan, ScanContext::WithIndex, qs)
+	}
+
+	async fn run_vector(
+		client: &Arc<Flaky>,
+		queries: u32,
+	) -> Result<Option<crate::result::OperationResult>> {
+		let kp = KeyProvider::new(KeyType::Integer, false);
+		let vp = ValueProvider::new(r#"{ "e": "vector:8" }"#).expect("template parses");
+		let clients = std::slice::from_ref(client);
+		bench(60)
+			.run_operation::<Flaky, DefaultDialect>(clients, vector_scan(), kp, vp, queries, 1)
+			.await
+	}
+
+	/// The context an adapter or the engine layer adds does not hide a failed
+	/// query from the harness.
+	#[test]
+	fn a_failed_query_is_recognised_under_context() {
+		let e = anyhow::Error::new(QueryFailed("x".to_string())).context("outer");
+		assert!(is_query_failure(&e));
+		assert!(!is_query_failure(&anyhow::anyhow!(NOT_SUPPORTED_ERROR)));
+		assert!(!is_query_failure(&anyhow::anyhow!("DiskANN KNN search failed")));
+	}
+
+	/// The bug in #282: a leg that fails some of its queries runs to the end
+	/// and reports how many failed, with latency and recall taken over the
+	/// queries that succeeded, rather than being thrown away as a skip.
+	#[tokio::test]
+	async fn failed_queries_are_counted_and_the_leg_runs_on() {
+		let client = Flaky::new(4, Failure::Query);
+		let result = run_vector(&client, 20).await.unwrap().expect("a failing leg is not a skip");
+		assert_eq!(client.calls.load(Ordering::Relaxed), 20, "the leg stopped early");
+		let f = result.query_failures().expect("a vector scan reports failures");
+		assert_eq!((f.failed, f.attempted), (5, 20));
+		assert!((f.rate - 0.25).abs() < 1e-12);
+		assert_eq!(result.samples(), 15, "latency covers the answered queries only");
+		let recall = result.recall.expect("answered queries are scored");
+		assert_eq!(recall.queries, 15, "recall covers the answered queries only");
+	}
+
+	/// A leg with no failures still reports the count, as a zero.
+	#[tokio::test]
+	async fn a_clean_leg_reports_zero_failures() {
+		let client = Flaky::new(0, Failure::Query);
+		let result = run_vector(&client, 10).await.unwrap().expect("ran");
+		let f = result.query_failures().expect("a vector scan reports failures");
+		assert_eq!((f.failed, f.attempted), (0, 10));
+	}
+
+	/// A leg whose every query fails is still a result, not a skip.
+	#[tokio::test]
+	async fn a_leg_whose_every_query_fails_is_reported() {
+		let client = Flaky::new(1, Failure::Query);
+		let result = run_vector(&client, 8).await.unwrap().expect("a failing leg is not a skip");
+		let f = result.query_failures().expect("a vector scan reports failures");
+		assert_eq!((f.failed, f.attempted), (8, 8));
+		assert_eq!(result.samples(), 0);
+		assert!(result.recall.is_none());
+	}
+
+	/// The distinction the fix rests on: `NotSupported` from the search path
+	/// is still a skip, and any other error still aborts the leg.
+	#[tokio::test]
+	async fn unsupported_still_skips_and_other_errors_still_abort() {
+		let skipped = run_vector(&Flaky::new(1, Failure::Unsupported), 4).await.unwrap();
+		assert!(skipped.is_none(), "NotSupported must still skip");
+		let err = run_vector(&Flaky::new(3, Failure::Other), 9).await;
+		assert!(err.is_err(), "an unrecognised error must still abort");
+	}
+
+	/// Only a vector scan reports a failure count; on any other operation a
+	/// zero would claim something was counted that was not.
+	#[tokio::test]
+	async fn other_operations_report_no_failure_count() {
+		let client = Builder::new(Duration::ZERO, Duration::ZERO);
+		let result = run_build(&bench(60), &client, vector_build()).await.unwrap().expect("ran");
+		assert!(result.query_failures().is_none());
+	}
+
+	/// Warm a vector index against `client` with the scan and queries of
+	/// [`vector_scan`], on a one-row corpus so the query ceiling is its floor.
+	async fn warm(client: &Arc<Flaky>) {
+		let BenchmarkOperation::VectorScan(scan, ctx, qs) = vector_scan() else {
+			unreachable!()
+		};
+		let kp = KeyProvider::new(KeyType::Integer, false);
+		bench(60)
+			.warm_vector_index(std::slice::from_ref(client), &scan, &qs, &kp, ctx)
+			.await
+			.expect("warm-up does not fail on failed queries");
+	}
+
+	/// An index that fails every query has no latency to settle. Warm-up stops
+	/// at the query ceiling instead of spending the whole time budget on it.
+	#[tokio::test]
+	async fn warm_up_on_an_index_that_fails_every_query_stops_at_the_ceiling() {
+		let client = Flaky::new(1, Failure::Query);
+		warm(&client).await;
+		assert_eq!(client.calls.load(Ordering::Relaxed), super::VECTOR_WARMUP_MIN_QUERIES);
+		assert_eq!(client.answered.load(Ordering::Relaxed), 0);
+	}
+
+	/// The ceiling counts answers. At an 80% failure rate, a ceiling on
+	/// queries sent (500 here) would leave 100 answers, short of the span of
+	/// windows the plateau check needs, and every such leg would be reported
+	/// as a cold index.
+	#[tokio::test]
+	async fn warm_up_ceiling_counts_answers_not_queries_sent() {
+		let client = Flaky::with(5, Failure::Query, true, Duration::ZERO);
+		warm(&client).await;
+		let answered = client.answered.load(Ordering::Relaxed);
+		let least = super::VECTOR_WARMUP_WINDOW * (VECTOR_WARMUP_PLATEAU_SPAN as u32 + 1);
+		assert!(answered >= least, "stopped after {answered} answered queries, below {least}");
+		assert!(answered <= super::VECTOR_WARMUP_MIN_QUERIES + super::VECTOR_WARMUP_WINDOW);
+	}
+
+	/// A timed window is sized on the queries it starts, answered or not. Sized
+	/// on answers, a leg failing half its queries would get half the budget and
+	/// close its window at about three quarters of its length.
+	///
+	/// On a paused clock, so the result is exact rather than at the mercy of a
+	/// loaded machine: each query takes 2ms of virtual time, the warm-up runs
+	/// 75 of them, and a window sized on them runs its 300ms, 150 queries.
+	#[tokio::test(start_paused = true)]
+	async fn a_timed_window_with_failing_queries_runs_its_full_length() {
+		let measure = ms(300);
+		let window = Window {
+			warmup: ms(150),
+			measure,
+			min: 1,
+			max: 1_000_000,
+			ramp: 0,
+		};
+		let client = Flaky::with(2, Failure::Query, false, ms(2));
+		let kp = KeyProvider::new(KeyType::Integer, false);
+		let vp = ValueProvider::new(r#"{ "e": "vector:8" }"#).expect("template parses");
+		let result = bench(60)
+			.run_operation::<Flaky, DefaultDialect>(
+				std::slice::from_ref(&client),
+				vector_scan(),
+				kp,
+				vp,
+				Iterations::Timed(window),
+				1,
+			)
+			.await
+			.unwrap()
+			.expect("a failing leg is not a skip");
+		let f = result.query_failures().expect("a vector scan reports failures");
+		assert!(f.failed > 0 && f.failed < f.attempted, "{f:?}");
+		// Sized on answers, the budget would be 113 queries and the window
+		// would close at about 226ms.
+		assert!(f.attempted >= 145, "window closed after {} queries: {f:?}", f.attempted);
+		assert!(
+			result.elapsed() >= measure,
+			"window closed after {:?} of {measure:?}",
+			result.elapsed()
+		);
+	}
+
+	/// Failed queries do not fill a warm-up window. If they did, half of each
+	/// window would be failures, and an index could be called settled on half
+	/// the answers the plateau check is meant to see.
+	#[tokio::test]
+	async fn warm_up_windows_are_made_of_answered_queries() {
+		let client = Flaky::new(2, Failure::Query);
+		warm(&client).await;
+		let answered = client.answered.load(Ordering::Relaxed);
+		let window = super::VECTOR_WARMUP_WINDOW;
+		// The plateau check needs a full span of windows before it can stop
+		// warm-up, plus the window it compares, all of answered queries.
+		let least = window * (VECTOR_WARMUP_PLATEAU_SPAN as u32 + 1);
+		assert!(answered >= least, "stopped after {answered} answered queries, below {least}");
+		// Stopping on a plateau ends on a full window of answers; only the
+		// ceiling can end on a partial one.
+		let calls = client.calls.load(Ordering::Relaxed);
+		assert!(
+			answered.is_multiple_of(window) || calls >= super::VECTOR_WARMUP_MIN_QUERIES,
+			"{answered} answered of {calls} sent"
+		);
 	}
 }
