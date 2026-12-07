@@ -14,12 +14,15 @@ use arangors::client::ClientExt;
 use arangors::document::Document;
 use arangors::document::options::InsertOptions;
 use arangors::document::options::RemoveOptions;
+use arangors::index::{Index as ArangoIndex, IndexSettings};
 use arangors::{ClientError, Collection, Database, GenericConnection};
 use async_trait::async_trait;
 use http::HeaderMap;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::convert::TryInto;
 use std::hint::black_box;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const DEFAULT: &str = "http://127.0.0.1:8529";
@@ -140,6 +143,9 @@ pub(crate) struct ArangoDBClientProvider {
 	sync: bool,
 	key: KeyType,
 	url: String,
+	/// Names of the indexes this run created, shared by every client: a
+	/// build and the drop that pairs with it can run on different clients.
+	built: Arc<Mutex<HashSet<String>>>,
 }
 
 impl BenchmarkEngine<ArangoDBClient> for ArangoDBClientProvider {
@@ -149,6 +155,7 @@ impl BenchmarkEngine<ArangoDBClient> for ArangoDBClientProvider {
 			sync: options.sync,
 			key: kt,
 			url: options.endpoint.as_deref().unwrap_or(DEFAULT).to_owned(),
+			built: Arc::default(),
 		})
 	}
 	/// Creates a new client for this benchmarking engine
@@ -166,6 +173,7 @@ impl BenchmarkEngine<ArangoDBClient> for ArangoDBClientProvider {
 			connection: conn,
 			database: db,
 			collection: co,
+			built: self.built.clone(),
 		})
 	}
 	/// The number of seconds to wait before connecting
@@ -180,6 +188,45 @@ pub(crate) struct ArangoDBClient {
 	connection: GenericConnection<Http2ReqwestClient>,
 	database: Database<Http2ReqwestClient>,
 	collection: Collection<Http2ReqwestClient>,
+	/// See [`ArangoDBClientProvider::built`].
+	built: Arc<Mutex<HashSet<String>>>,
+}
+
+/// The persistent index `build_index` creates for `spec`, or `None` when the
+/// spec needs no DDL.
+fn persistent_index(spec: &Index, name: &str) -> Result<Option<ArangoIndex>> {
+	match spec.index_type.as_deref() {
+		// COUNT-style scans are answered by ArangoDB's collection count with
+		// no DDL required — the speedup lives in the scan query branch below.
+		Some("count") => Ok(None),
+		// No shipped config gives a full-text scan an `arangodb` condition,
+		// so both legs of every full-text scan already stop at
+		// `filter_clause`, and an inverted index would cost its build time
+		// and serve no query. Adding one needs AQL conditions first, and
+		// the two legs could not share one: without an inverted index,
+		// `PHRASE` in a plain FILTER is rejected (error 501), and
+		// `ANALYZER(r.words == 'hello', 'text_en')` compares the raw string
+		// and matches nothing (checked on ArangoDB 3.12).
+		Some("fulltext") => bail!(NOT_SUPPORTED_ERROR),
+		// Any other backend hint (e.g. MongoDB's `2dsphere`) has no mapping
+		// here, so the leg is reported as not supported.
+		Some(_) => bail!(NOT_SUPPORTED_ERROR),
+		// Scalar, compound and array-element fields: a persistent index.
+		// `tags.*` becomes `tags[*]`, one index entry per array element.
+		None => Ok(Some(
+			ArangoIndex::builder()
+				.name(name)
+				.fields(ArangoDBDialect::index_fields(spec))
+				.settings(IndexSettings::Persistent {
+					unique: spec.unique.unwrap_or(false),
+					sparse: false,
+					// The server default for an array index: a document
+					// listing a tag twice stores one entry for it.
+					deduplicate: true,
+				})
+				.build(),
+		)),
+	}
 }
 
 async fn create_arango_client(
@@ -289,18 +336,35 @@ impl BenchmarkClient for ArangoDBClient {
 		}
 	}
 
-	async fn build_index(&self, spec: &Index, _name: &str) -> Result<()> {
-		// COUNT-style scans are answered by ArangoDB's collection count with no
-		// DDL required — the speedup lives in the scan query branch below.
-		if spec.index_type.as_deref() == Some("count") {
+	async fn build_index(&self, spec: &Index, name: &str) -> Result<()> {
+		let Some(index) = persistent_index(spec, name)? else {
 			return Ok(());
+		};
+		let created = self.database.create_index("record", &index).await?;
+		// ArangoDB answers a create that matches an existing index's
+		// definition with that index, whatever its name. It is left over
+		// from an interrupted run (a query run keeps the dataset), so the
+		// scan's unindexed leg has already run with it in place.
+		if created.is_newly_created != Some(true) {
+			bail!(
+				"ArangoDB already has an index `{}` on {:?}, left over from an earlier run; \
+				 drop it, or reload the dataset, then run again",
+				created.name,
+				created.fields
+			);
 		}
-		bail!(NOT_SUPPORTED_ERROR)
+		self.built.lock().unwrap().insert(name.to_string());
+		Ok(())
 	}
 
-	async fn drop_index(&self, _name: &str) -> Result<()> {
-		// Symmetric to `build_index`: the only path that returns `Ok` above is
-		// the COUNT no-op, so there's no real index to drop.
+	async fn drop_index(&self, name: &str) -> Result<()> {
+		// Drop only what `build_index` created: the COUNT path creates
+		// nothing, so it sends no request. The handle `collection/name`
+		// resolves by name.
+		if !self.built.lock().unwrap().remove(name) {
+			return Ok(());
+		}
+		self.database.delete_index(&format!("record/{name}")).await?;
 		Ok(())
 	}
 
@@ -553,5 +617,67 @@ impl ArangoDBClient {
 				Ok(count as usize)
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn index(fields: &[&str], index_type: Option<&str>, unique: Option<bool>) -> Index {
+		Index {
+			skip: false,
+			name: None,
+			indexed_only: false,
+			fields: fields.iter().map(|s| s.to_string()).collect(),
+			unique,
+			index_type: index_type.map(str::to_string),
+		}
+	}
+
+	fn not_supported(spec: &Index) -> bool {
+		persistent_index(spec, "idx").unwrap_err().to_string() == NOT_SUPPORTED_ERROR
+	}
+
+	#[test]
+	fn count_index_needs_no_ddl() {
+		assert!(persistent_index(&index(&[], Some("count"), None), "idx").unwrap().is_none());
+	}
+
+	#[test]
+	fn fulltext_and_unknown_types_are_not_supported() {
+		// NOT_SUPPORTED marks the leg as skipped; any other error ends the run.
+		assert!(not_supported(&index(&["words"], Some("fulltext"), None)));
+		assert!(not_supported(&index(&["location"], Some("2dsphere"), None)));
+	}
+
+	#[test]
+	fn plain_spec_builds_a_named_persistent_index() {
+		let built = persistent_index(&index(&["tags.*", "created_at"], None, None), "scan_id")
+			.unwrap()
+			.unwrap();
+		assert_eq!(built.name, "scan_id");
+		assert_eq!(built.fields, vec!["tags[*]", "created_at"]);
+		assert!(matches!(
+			built.settings,
+			IndexSettings::Persistent {
+				unique: false,
+				sparse: false,
+				deduplicate: true
+			}
+		));
+	}
+
+	#[test]
+	fn unique_flag_carries_over() {
+		let built =
+			persistent_index(&index(&["number"], None, Some(true)), "idx").unwrap().unwrap();
+		assert!(matches!(
+			built.settings,
+			IndexSettings::Persistent {
+				unique: true,
+				..
+			}
+		));
 	}
 }
