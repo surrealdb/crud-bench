@@ -360,6 +360,10 @@ pub(crate) enum FilterOp {
 	/// Membership in a list — the natural way to dial selectivity on a
 	/// categorical column, where each additional label adds its own share.
 	In,
+	/// Great-circle (Haversine) distance from a reference `(lon, lat)` point is
+	/// strictly less than `radius_m` metres (`value = [lon, lat, radius_m]`).
+	#[serde(rename = "within_m")]
+	WithinMeters,
 	/// A full-text match of one term in a text column: the column holds the
 	/// term as a whole word, whatever its case. Engines answer it through a
 	/// full-text index on the column, which the scan builds; the answer key
@@ -373,8 +377,8 @@ impl FilterOp {
 		matches!(self, FilterOp::Lt | FilterOp::Lte | FilterOp::Gt | FilterOp::Gte)
 	}
 
-	/// SQL / SurrealQL spelling. `IN` is handled by the caller because its
-	/// right-hand side is bracketed differently per dialect.
+	/// SQL / SurrealQL spelling. `IN` and `within_m` are handled by the caller
+	/// because their right-hand sides are formatted per dialect.
 	fn to_sql(self) -> &'static str {
 		match self {
 			FilterOp::Eq => "=",
@@ -384,6 +388,7 @@ impl FilterOp {
 			FilterOp::Gt => ">",
 			FilterOp::Gte => ">=",
 			FilterOp::In => "IN",
+			FilterOp::WithinMeters => "within_m",
 			FilterOp::Matches => "@@",
 		}
 	}
@@ -415,14 +420,15 @@ impl FilterValue {
 
 /// How a filter column is declared in a RediSearch index.
 ///
-/// RediSearch has no general scalar type: a column is either `NUMERIC`, and
-/// queried with a range, or `TAG`, and queried by exact label. The choice is
-/// fixed at `FT.CREATE` time, before any scan runs, so it is derived from the
-/// schema's column type rather than from the predicate.
+/// RediSearch has no general scalar type: a column is `NUMERIC` (queried with a
+/// range), `TAG` (queried by exact label), or `GEO` (queried by radius). The
+/// choice is fixed at `FT.CREATE` time, before any scan runs, so it is derived
+/// from the schema's column type rather than from the predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FilterFieldKind {
 	Numeric,
 	Tag,
+	Geo,
 }
 
 /// The scalar type of a filter column, for engines that must declare it
@@ -440,6 +446,7 @@ pub(crate) enum FilterColumnType {
 	Bool,
 	Datetime,
 	Decimal,
+	Point,
 }
 
 impl FilterColumnType {
@@ -454,16 +461,18 @@ impl FilterColumnType {
 			ColumnType::Bool => Self::Bool,
 			ColumnType::DateTime => Self::Datetime,
 			ColumnType::Decimal => Self::Decimal,
+			ColumnType::Point => Self::Point,
 			_ => return None,
 		})
 	}
 
 	/// How RediSearch declares the column: datetimes as epoch seconds and
-	/// decimals as their value, both NUMERIC.
+	/// decimals as their value, both NUMERIC, and points as GEO.
 	fn kind(self) -> FilterFieldKind {
 		match self {
 			Self::Int | Self::Float | Self::Datetime | Self::Decimal => FilterFieldKind::Numeric,
 			Self::String | Self::Bool => FilterFieldKind::Tag,
+			Self::Point => FilterFieldKind::Geo,
 		}
 	}
 
@@ -477,7 +486,8 @@ impl FilterColumnType {
 	/// each engine, which are different wrong answers.
 	fn accepts(self, value: &FilterScalar) -> bool {
 		match self {
-			Self::Int | Self::Float => value.is_numeric(),
+			// `within_m` takes `[lon, lat, radius_m]`.
+			Self::Int | Self::Float | Self::Point => value.is_numeric(),
 			Self::String => matches!(value, FilterScalar::Text(_)),
 			Self::Bool => matches!(value, FilterScalar::Bool(_)),
 			Self::Datetime => matches!(value, FilterScalar::Datetime(_)),
@@ -493,6 +503,7 @@ impl FilterColumnType {
 			Self::Bool => "a boolean, e.g. value = true",
 			Self::Datetime => "a datetime, e.g. value = { datetime = \"2024-01-01T00:00:00Z\" }",
 			Self::Decimal => "a decimal, e.g. value = { decimal = \"12.5\" }",
+			Self::Point => "numbers, e.g. value = [2.3522, 48.8566, 50000] with `within_m`",
 		}
 	}
 }
@@ -549,7 +560,7 @@ impl Comparison {
 		let Some(ty) = FilterColumnType::of(column) else {
 			bail!(
 				"vector filter `{name}`: field `{}` is a {column:?} column; filters are supported \
-				 on integer, float, string, boolean, datetime and decimal columns",
+				 on integer, float, string, boolean, datetime, decimal and point columns",
 				self.field
 			);
 		};
@@ -560,10 +571,45 @@ impl Comparison {
 		for v in values {
 			v.validate().map_err(|e| anyhow::anyhow!("vector filter `{name}`: {e}"))?;
 		}
+		if (ty == FilterColumnType::Point) != (self.op == FilterOp::WithinMeters) {
+			bail!(
+				"vector filter `{name}`: `within_m` requires a point column and a point column \
+				 requires `within_m`"
+			);
+		}
 		match self.op {
 			FilterOp::In => {
 				if matches!(self.value, FilterValue::One(_)) {
 					bail!("vector filter `{name}`: `in` takes a list, e.g. value = [0, 1]");
+				}
+			}
+			FilterOp::WithinMeters => {
+				if !matches!(&self.value, FilterValue::Many(v) if v.len() == 3) {
+					bail!(
+						"vector filter `{name}`: `within_m` takes `[lon, lat, radius_m]`, e.g. \
+						 value = [2.3522, 48.8566, 50000]"
+					);
+				}
+				for v in values {
+					if !v.is_numeric() {
+						bail!(
+							"vector filter `{name}`: `within_m` takes numeric `[lon, lat, radius_m]`"
+						);
+					}
+				}
+				let lon = values[0].as_f64().expect("numeric");
+				let lat = values[1].as_f64().expect("numeric");
+				let radius_m = values[2].as_f64().expect("numeric");
+				if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+					bail!(
+						"vector filter `{name}`: `within_m` coordinates ({lon}, {lat}) out of range \
+						 (lon in -180..=180, lat in -90..=90)"
+					);
+				}
+				if radius_m <= 0.0 {
+					bail!(
+						"vector filter `{name}`: `within_m` radius must be positive, got {radius_m}"
+					);
 				}
 			}
 			FilterOp::Matches => {
@@ -678,6 +724,15 @@ impl Comparison {
 			FilterOp::Eq => equals(cell, &values[0]),
 			FilterOp::Ne => !equals(cell, &values[0]),
 			FilterOp::In => values.iter().any(|v| equals(cell, v)),
+			FilterOp::WithinMeters => match cell {
+				BenchValue::Point(lon, lat) => {
+					let ref_lon = values[0].as_f64().expect("validated");
+					let ref_lat = values[1].as_f64().expect("validated");
+					let radius_m = values[2].as_f64().expect("validated");
+					haversine_distance_m(*lon, *lat, ref_lon, ref_lat) < radius_m
+				}
+				_ => false,
+			},
 			op => match compare(cell, &values[0]) {
 				// A row whose cell is not comparable with the literal cannot
 				// satisfy an ordering predicate. `validate` has already ruled
@@ -689,12 +744,18 @@ impl Comparison {
 					FilterOp::Lte => ord != Ordering::Greater,
 					FilterOp::Gt => ord == Ordering::Greater,
 					FilterOp::Gte => ord != Ordering::Less,
-					_ => unreachable!("eq/ne/in handled above"),
+					_ => unreachable!("eq/ne/in/within_m handled above"),
 				},
 			},
 		})
 	}
 
+	/// Render as a SQL / SurrealQL boolean expression, with identifiers escaped
+	/// and typed literals written by the caller's dialect.
+	///
+	/// The two dialects agree on scalar operators; they differ in how an `IN`
+	/// list is bracketed and how a geodesic radius predicate (`within_m`) is
+	/// expressed, which [`ListSyntax`] carries.
 	fn to_sql<D: Dialect>(&self, list: ListSyntax) -> String {
 		let field = D::escape_field(self.field.clone());
 		match self.op {
@@ -708,6 +769,23 @@ impl Comparison {
 					.join(", ");
 				let (open, close) = list.brackets();
 				format!("{field} IN {open}{items}{close}")
+			}
+			FilterOp::WithinMeters => {
+				let values = self.value.scalars();
+				let lon = values[0].to_sql_literal::<D>();
+				let lat = values[1].to_sql_literal::<D>();
+				let radius_m = values[2].to_sql_literal::<D>();
+				match list {
+					ListSyntax::Brackets => {
+						format!("geo::distance({field}, ({lon}, {lat})) < {radius_m}")
+					}
+					ListSyntax::Parens => {
+						let lon_f = values[0].as_f64().expect("validated");
+						let lat_f = values[1].as_f64().expect("validated");
+						let rad_f = values[2].as_f64().expect("validated");
+						postgres_within_meters_sql(&field, lon_f, lat_f, rad_f)
+					}
+				}
 			}
 			FilterOp::Matches => {
 				D::full_text_match(field, self.value.scalars()[0].to_sql_literal::<D>())
@@ -768,9 +846,21 @@ impl Comparison {
 						out.push(')');
 						out
 					}
+					FilterOp::WithinMeters => {
+						bail!("redis: `within_m` is not supported on a NUMERIC field")
+					}
 					FilterOp::Matches => bail!(crate::benchmark::NOT_SUPPORTED_ERROR),
 				}
 			}
+			FilterFieldKind::Geo => match self.op {
+				FilterOp::WithinMeters => {
+					let lon = values[0].to_redis_number()?;
+					let lat = values[1].to_redis_number()?;
+					let radius_m = values[2].to_redis_number()?;
+					format!("@{field}:[{lon} {lat} {radius_m} m]")
+				}
+				op => bail!("redis: `{}` is not supported on a GEO field", op.to_sql()),
+			},
 		})
 	}
 }
@@ -1133,6 +1223,61 @@ impl VectorFilter {
 	}
 }
 
+/// Mean Earth radius in metres (IUGG / GRS80 authalic sphere), matching
+/// `geo::Haversine` (used by SurrealDB's `geo::distance`) and PostgreSQL's
+/// `earthdistance` extension.
+const EARTH_RADIUS_M: f64 = 6_371_008.8;
+
+/// Metres per statute mile, used to convert a metre radius into the unit
+/// PostgreSQL's `earthdistance` point `<@>` operator returns.
+const METERS_PER_STATUTE_MILE: f64 = 1609.344;
+
+/// Great-circle (Haversine) distance in metres between two `(lon, lat)` degree
+/// pairs on a sphere of radius [`EARTH_RADIUS_M`].
+fn haversine_distance_m(lon1_deg: f64, lat1_deg: f64, lon2_deg: f64, lat2_deg: f64) -> f64 {
+	let lat1 = lat1_deg.to_radians();
+	let lat2 = lat2_deg.to_radians();
+	let dlat = (lat2_deg - lat1_deg).to_radians();
+	let dlon = (lon2_deg - lon1_deg).to_radians();
+	let a = ((dlat * 0.5).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon * 0.5).sin().powi(2))
+		.clamp(0.0, 1.0);
+	let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
+	EARTH_RADIUS_M * c
+}
+
+/// Render a geodesic radius predicate for PostgreSQL (`point` + `earthdistance`).
+///
+/// Pairs an exact `<@>` statute-mile distance filter with a conservative
+/// spherical-cap bounding box (`<@ box`), so PostgreSQL's planner can drive a
+/// `GiST (point_ops)` bitmap scan when `filter_index = true`.
+fn postgres_within_meters_sql(field: &str, lon: f64, lat: f64, radius_m: f64) -> String {
+	let miles = radius_m / METERS_PER_STATUTE_MILE;
+	// Pad the angular radius by 0.1% so the bounding box is a strict superset
+	// of the great-circle disk.
+	let angular_rad = (radius_m * 1.001) / EARTH_RADIUS_M;
+	let dlat_deg = angular_rad.to_degrees();
+	let min_lat = (lat - dlat_deg).max(-90.0);
+	let max_lat = (lat + dlat_deg).min(90.0);
+	let lat_rad = lat.to_radians();
+	let cos_lat = lat_rad.cos();
+	if min_lat > -90.0
+		&& max_lat < 90.0
+		&& angular_rad < std::f64::consts::FRAC_PI_2
+		&& angular_rad.sin() < cos_lat
+	{
+		let dlon_deg = (angular_rad.sin() / cos_lat).asin().to_degrees();
+		let min_lon = lon - dlon_deg;
+		let max_lon = lon + dlon_deg;
+		if min_lon >= -180.0 && max_lon <= 180.0 {
+			return format!(
+				"{field} <@ box '(({min_lon:.6}, {min_lat:.6}), ({max_lon:.6}, {max_lat:.6}))' \
+				 AND ({field} <@> point({lon:?}, {lat:?})) < {miles:.7}"
+			);
+		}
+	}
+	format!("({field} <@> point({lon:?}, {lat:?})) < {miles:.7}")
+}
+
 /// How a dialect brackets an `IN` list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListSyntax {
@@ -1243,6 +1388,7 @@ mod test {
 		"status": "string_enum:draft,published,archived",
 		"city": "string_enum:London,New York",
 		"active": "bool",
+		"location": "point",
 		"created_at": "datetime",
 		"price": "decimal",
 		"rate": "decimal_enum:0.5,1.25,-3",
@@ -1279,6 +1425,7 @@ mod test {
 			("status", FilterFieldKind::Tag),
 			("city", FilterFieldKind::Tag),
 			("active", FilterFieldKind::Tag),
+			("location", FilterFieldKind::Geo),
 		]
 		.into_iter()
 		.map(|(name, kind)| FilterField {
@@ -1913,6 +2060,62 @@ mod test {
 		assert_eq!(ty("active"), Some(FilterColumnType::Bool));
 		assert_eq!(ty("created_at"), Some(FilterColumnType::Datetime));
 		assert_eq!(ty("price"), Some(FilterColumnType::Decimal));
+		assert_eq!(ty("location"), Some(FilterColumnType::Point));
+	}
+
+	#[test]
+	fn matches_and_renders_within_meters() {
+		let vp = vp();
+		let f = filter(
+			r#"{"name":"r50","field":"location","op":"within_m","value":[2.3522,48.8566,50000]}"#,
+		);
+		f.validate(&vp).unwrap();
+		assert_eq!(f.comparisons()[0].field_kind(&vp.columns()), Some(FilterFieldKind::Geo));
+		// Paris itself (0 m) and Versailles (~17 km) are within 50 km; Lyon (~392 km) is not.
+		assert!(f.matches(&row(vec![("location", BenchValue::Point(2.3522, 48.8566))])).unwrap());
+		assert!(f.matches(&row(vec![("location", BenchValue::Point(2.1204, 48.8049))])).unwrap());
+		assert!(!f.matches(&row(vec![("location", BenchValue::Point(4.8357, 45.7640))])).unwrap());
+		assert_eq!(surreal(&f), "geo::distance(location, (2.3522, 48.8566)) < 50000");
+		let pg = ansi(&f);
+		assert!(pg.starts_with(r#""location" <@ box '"#), "{pg}");
+		assert!(
+			pg.ends_with(r#"AND ("location" <@> point(2.3522, 48.8566)) < 31.0685596"#),
+			"{pg}"
+		);
+		assert_eq!(redis(&f), "@f_location:[2.3522 48.8566 50000 m]");
+
+		// A radius composes like any other comparison.
+		let f = filter(
+			r#"{"name":"c","and":[
+				{"field":"location","op":"within_m","value":[2.3522,48.8566,50000]},
+				{"not":{"field":"active","op":"eq","value":true}}
+			]}"#,
+		);
+		f.validate(&vp).unwrap();
+		let r = |active: bool| {
+			row(vec![
+				("location", BenchValue::Point(2.1204, 48.8049)),
+				("active", BenchValue::Bool(active)),
+			])
+		};
+		assert!(f.matches(&r(false)).unwrap());
+		assert!(!f.matches(&r(true)).unwrap());
+		assert_eq!(
+			surreal(&f),
+			"(geo::distance(location, (2.3522, 48.8566)) < 50000 AND (!(active = true)))"
+		);
+		assert_eq!(redis(&f), "(@f_location:[2.3522 48.8566 50000 m] -(@f_active:{true}))");
+
+		// `within_m` needs a point column, and a point column needs `within_m`.
+		for bad in [
+			r#"{"name":"r","field":"number","op":"within_m","value":[2.3522,48.8566,50000]}"#,
+			r#"{"name":"r","field":"location","op":"eq","value":1}"#,
+			r#"{"name":"r","field":"location","op":"within_m","value":[2.3522,48.8566]}"#,
+			r#"{"name":"r","field":"location","op":"within_m","value":[200,48.8566,50000]}"#,
+			r#"{"name":"r","field":"location","op":"within_m","value":[2.3522,48.8566,0]}"#,
+		] {
+			assert!(filter(bad).validate(&vp).is_err(), "{bad}");
+		}
 	}
 
 	/// Generated datetime and decimal cells, written back as literals, select
