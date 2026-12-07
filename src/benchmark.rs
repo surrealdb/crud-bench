@@ -826,8 +826,12 @@ impl Benchmark {
 					unique: None,
 					index_type: None,
 				};
-				let vec_index_build = self
-					.run_operation::<C, D>(
+				// An engine that cannot serve this scan as configured — a
+				// variant tuning a setting it does not have — skips it before
+				// paying for an index build nothing would run against.
+				let supported = clients[0].supports_vector_query(&vq).await?;
+				let vec_index_build = if supported {
+					self.run_operation::<C, D>(
 						&clients[..1],
 						BenchmarkOperation::BuildVectorIndex(idx_spec, vq.clone(), dim, id.clone()),
 						kp,
@@ -835,7 +839,14 @@ impl Benchmark {
 						1,
 						leg_threads,
 					)
-					.await?;
+					.await?
+				} else {
+					None
+				};
+				// Whether the legs run at all: the engine serves the scan, and the
+				// index the strategy needs was built.
+				let legs_run =
+					supported && (!vq.index_strategy.requires_index() || vec_index_build.is_some());
 				if vec_index_build.is_some() {
 					// The timed build already waited until the index was
 					// queryable; this re-check is untimed and normally instant.
@@ -848,7 +859,7 @@ impl Benchmark {
 				// when the legs will not run.
 				let filter_indexes = if (vq.filter_index
 					|| vq.filters.iter().any(|f| f.op == FilterOp::Matches))
-					&& (!vq.index_strategy.requires_index() || vec_index_build.is_some())
+					&& legs_run
 				{
 					self.build_filter_indexes(&clients[0], &id, &vq, &vp.columns()).await?
 				} else {
@@ -879,7 +890,7 @@ impl Benchmark {
 					std::iter::once(None).chain(vq.filters.iter().cloned().map(Some)).collect()
 				};
 				let mut sweep_results: Vec<VectorLeg> = Vec::new();
-				if !strategy_needs_index || vec_index_build.is_some() {
+				if legs_run {
 					// Bruteforce has no search budget, so it runs once with no
 					// value to report.
 					let search_legs: Vec<Option<u32>> = if sweep.len() > 1 {
@@ -2264,9 +2275,13 @@ fn leg_heading(
 	filter: Option<&VectorFilter>,
 	selectivity: Option<f64>,
 ) -> Option<String> {
-	let mut parts = Vec::with_capacity(2);
+	let mut parts = Vec::with_capacity(3);
 	if let Some(value) = search {
 		parts.push(format!("{} = {value}", search_param_label(&vq.index_strategy)));
+	}
+	// A tuned leg names its tuning, so it never reads as the default one.
+	if let Some(iterative) = &vq.iterative_scan {
+		parts.push(iterative.label());
 	}
 	if !vq.filters.is_empty() {
 		parts.push(match filter {
@@ -2681,6 +2696,70 @@ mod test {
 		assert!(!super::reuses_index(&live, &g));
 		let other_title = r#"{ "name": "title", "fields": ["heading"], "index_type": "fulltext" }"#;
 		assert!(!super::shares_index(&g, &with_title("i", other_title)));
+	}
+
+	/// A tuned leg says so in its label, even where a default leg has none, so
+	/// the two never share a row name.
+	#[test]
+	fn an_iterative_scan_is_named_in_every_leg() {
+		let spec = |extra: &str| -> VectorQuerySpec {
+			serde_json::from_str(&format!(
+				r#"{{ "field": "e", "top_k": 10, "distance": "cosine",
+				   "index_strategy": {{ "kind": "hnsw", "m": 16, "ef_construction": 200,
+				   "ef_search": [16, 64] }},
+				   "filters": [{{ "name": "sel", "field": "number", "op": "lte", "value": 50 }}]
+				   {extra} }}"#
+			))
+			.expect("spec parses")
+		};
+		let default = spec("");
+		let tuned = spec(r#", "iterative_scan": { "mode": "relaxed_order" }"#);
+		let bounded = spec(
+			r#", "iterative_scan": { "mode": "strict_order", "max_scan_tuples": 40000,
+			   "scan_mem_multiplier": 4 }"#,
+		);
+		let filter = default.filters.first();
+		assert_eq!(
+			super::leg_heading(&default, Some(64), filter, None).as_deref(),
+			Some("ef_search = 64 · filter sel")
+		);
+		assert_eq!(
+			super::leg_heading(&tuned, Some(64), filter, None).as_deref(),
+			Some("ef_search = 64 · iterative_scan = relaxed_order · filter sel")
+		);
+		assert_eq!(
+			super::leg_heading(&bounded, None, None, None).as_deref(),
+			Some(
+				"iterative_scan = strict_order, max_scan_tuples = 40000, scan_mem_multiplier = 4 \
+				 · unfiltered"
+			)
+		);
+		// No sweep and no filters: the default has no label, the variant still does.
+		let mut plain = tuned.with_filter(None);
+		plain.filters.clear();
+		assert_eq!(
+			super::leg_heading(&plain, None, None, None).as_deref(),
+			Some("iterative_scan = relaxed_order")
+		);
+	}
+
+	/// An engine that has not said it can apply an iterative scan declines it,
+	/// so the harness skips that variant rather than running its default under
+	/// the variant's label; a plain scan is still served.
+	#[tokio::test]
+	async fn engines_decline_an_iterative_scan_by_default() {
+		let client = Builder::new(Duration::ZERO, Duration::ZERO);
+		let spec = |extra: &str| -> VectorQuerySpec {
+			serde_json::from_str(&format!(
+				r#"{{ "field": "e", "top_k": 10, "distance": "cosine",
+				   "index_strategy": {{ "kind": "hnsw", "m": 16, "ef_construction": 200,
+				   "ef_search": 64 }} {extra} }}"#
+			))
+			.expect("spec parses")
+		};
+		assert!(client.supports_vector_query(&spec("")).await.unwrap());
+		let tuned = spec(r#", "iterative_scan": { "mode": "relaxed_order" }"#);
+		assert!(!client.supports_vector_query(&tuned).await.unwrap());
 	}
 
 	/// Index names are scoped by scan and reduced to identifier characters, so
