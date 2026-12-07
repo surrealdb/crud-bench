@@ -5,7 +5,9 @@ use crate::docker::DockerParams;
 use crate::engine::{BenchmarkClient, BenchmarkEngine, KnnKey, ScanContext, index_poll_interval};
 use crate::value::BenchValue;
 use crate::valueprovider::{ColumnType, Columns};
-use crate::vectorfilter::{FilterColumnType, FilterField, FilterFieldKind, redis_field_name};
+use crate::vectorfilter::{
+	FilterColumnType, FilterField, FilterFieldKind, redis_field_name, redis_numeric_cell,
+};
 use crate::{
 	Benchmark, Index, KeyType, Projection, Scan, VectorDistance, VectorIndexStrategy,
 	VectorQuerySpec,
@@ -542,12 +544,11 @@ impl BenchmarkClient for RedisClient {
 /// engine decides for itself whether to narrow the candidate set first or run
 /// the KNN and filter after, and which it picks is precisely what a filtered
 /// benchmark is measuring.
-fn redis_knn_query(vq: &VectorQuerySpec, kind: Option<FilterFieldKind>) -> Result<String> {
+fn redis_knn_query(vq: &VectorQuerySpec, fields: &[FilterField]) -> Result<String> {
 	let k = vq.top_k;
-	let prefilter = match (vq.filter(), kind) {
-		(Some(f), Some(kind)) => format!("({})", f.to_redis(kind)?),
-		(Some(f), None) => bail!("redis: filter `{}` has no indexed column kind", f.name),
-		(None, _) => "*".to_string(),
+	let prefilter = match vq.filter() {
+		Some(f) => format!("({})", f.to_redis(fields)?),
+		None => "*".to_string(),
 	};
 	Ok(match vq.index_strategy {
 		// Bruteforce is a FLAT index — an exact scan with no search budget to
@@ -570,6 +571,12 @@ fn redis_filter_cell(cell: &BenchValue, field: &FilterField) -> Result<String> {
 		(FilterFieldKind::Numeric, BenchValue::Int(i)) => i.to_string(),
 		(FilterFieldKind::Numeric, BenchValue::UInt(u)) => u.to_string(),
 		(FilterFieldKind::Numeric, BenchValue::Float(f)) => f.to_string(),
+		(FilterFieldKind::Numeric, cell @ (BenchValue::DateTime(_) | BenchValue::Decimal(_))) => {
+			match redis_numeric_cell(cell) {
+				Some(text) => text?,
+				None => unreachable!("a datetime or decimal cell has a numeric form"),
+			}
+		}
 		(FilterFieldKind::Tag, BenchValue::String(t)) => t.clone(),
 		(FilterFieldKind::Tag, BenchValue::Bool(b)) => b.to_string(),
 		(FilterFieldKind::Geo, BenchValue::Point(lon, lat)) => format!("{lon},{lat}"),
@@ -651,16 +658,9 @@ impl RedisClient {
 			.ok_or_else(|| anyhow!("knn_scan: scan `{}` missing vector_query", scan.name))?;
 		let k = vq.top_k;
 		let bytes: &[u8] = bytemuck::cast_slice(query);
-		let kind = match vq.filter() {
-			Some(f) => match self.filter_fields.iter().find(|x| x.name == f.field) {
-				Some(field) => Some(field.kind),
-				// The column was never mirrored, so filtering on it would
-				// quietly match nothing. Skipping is the honest answer.
-				None => bail!(NOT_SUPPORTED_ERROR),
-			},
-			None => None,
-		};
-		let query_arg = redis_knn_query(vq, kind)?;
+		// A comparison on a column that was never mirrored would quietly match
+		// nothing, so the rendering refuses it and the leg is skipped.
+		let query_arg = redis_knn_query(vq, &self.filter_fields)?;
 		let mut conn = self.conn_record.lock().await;
 		let res: redis::Value = redis::cmd("FT.SEARCH")
 			.arg(&scan.id)
@@ -772,8 +772,22 @@ impl RedisClient {
 mod test {
 	use super::{parse_ft_info, redis_knn_query};
 	use crate::VectorQuerySpec;
-	use crate::vectorfilter::FilterFieldKind;
+	use crate::vectorfilter::{FilterField, FilterFieldKind};
 	use redis::Value;
+
+	/// The mirror a run filtering on `number` and `status` sets up.
+	fn mirrored() -> Vec<FilterField> {
+		vec![
+			FilterField {
+				name: "number".into(),
+				kind: FilterFieldKind::Numeric,
+			},
+			FilterField {
+				name: "status".into(),
+				kind: FilterFieldKind::Tag,
+			},
+		]
+	}
 
 	/// Build a resolved [`VectorQuerySpec`] the way the leg expansion hands one
 	/// to an adapter: at most one search value and at most one predicate.
@@ -792,9 +806,9 @@ mod test {
 	/// are unchanged by the filter machinery.
 	#[test]
 	fn unfiltered_queries_are_unchanged() {
-		assert_eq!(redis_knn_query(&spec(FLAT, "[]"), None).unwrap(), "*=>[KNN 10 @v $q AS score]");
+		assert_eq!(redis_knn_query(&spec(FLAT, "[]"), &[]).unwrap(), "*=>[KNN 10 @v $q AS score]");
 		assert_eq!(
-			redis_knn_query(&spec(HNSW, "[]"), None).unwrap(),
+			redis_knn_query(&spec(HNSW, "[]"), &[]).unwrap(),
 			"*=>[KNN 10 @v $q EF_RUNTIME 64 AS score]"
 		);
 	}
@@ -806,7 +820,7 @@ mod test {
 		assert_eq!(
 			redis_knn_query(
 				&spec(HNSW, r#"[{ "name": "s", "field": "number", "op": "lte", "value": 50 }]"#),
-				Some(FilterFieldKind::Numeric)
+				&mirrored()
 			)
 			.unwrap(),
 			"(@f_number:[-inf 50])=>[KNN 10 @v $q EF_RUNTIME 64 AS score]"
@@ -817,10 +831,56 @@ mod test {
 					FLAT,
 					r#"[{ "name": "l", "field": "status", "op": "in", "value": ["draft", "archived"] }]"#
 				),
-				Some(FilterFieldKind::Tag)
+				&mirrored()
 			)
 			.unwrap(),
 			"(@f_status:{draft|archived})=>[KNN 10 @v $q AS score]"
+		);
+		// A compound is one parenthesised group in front of the KNN clause.
+		assert_eq!(
+			redis_knn_query(
+				&spec(
+					FLAT,
+					r#"[{ "name": "c", "or": [
+						{ "field": "number", "op": "lte", "value": 50 },
+						{ "not": { "field": "status", "op": "eq", "value": "draft" } }
+					] }]"#
+				),
+				&mirrored()
+			)
+			.unwrap(),
+			"((@f_number:[-inf 50] | -(@f_status:{draft})))=>[KNN 10 @v $q AS score]"
+		);
+		// `ne` under `or` negates one term, inside the union's group.
+		assert_eq!(
+			redis_knn_query(
+				&spec(
+					FLAT,
+					r#"[{ "name": "c", "or": [
+						{ "field": "status", "op": "ne", "value": "draft" },
+						{ "field": "number", "op": "ne", "value": 50 }
+					] }]"#
+				),
+				&mirrored()
+			)
+			.unwrap(),
+			"((-@f_status:{draft} | -@f_number:[50 50]))=>[KNN 10 @v $q AS score]"
+		);
+		// Negation is rendered as written, not rewritten: a double negation
+		// keeps both groups.
+		assert_eq!(
+			redis_knn_query(
+				&spec(
+					FLAT,
+					r#"[{ "name": "c", "not": { "not": { "or": [
+						{ "field": "status", "op": "eq", "value": "draft" },
+						{ "field": "number", "op": "gt", "value": 50 }
+					] } } }]"#
+				),
+				&mirrored()
+			)
+			.unwrap(),
+			"(-(-((@f_status:{draft} | @f_number:[(50 +inf]))))=>[KNN 10 @v $q AS score]"
 		);
 	}
 
@@ -831,7 +891,21 @@ mod test {
 		assert!(
 			redis_knn_query(
 				&spec(HNSW, r#"[{ "name": "s", "field": "number", "op": "lte", "value": 50 }]"#),
-				None
+				&[]
+			)
+			.is_err()
+		);
+		// Nor may one comparison of a compound reach past the mirror.
+		assert!(
+			redis_knn_query(
+				&spec(
+					HNSW,
+					r#"[{ "name": "c", "and": [
+						{ "field": "number", "op": "lte", "value": 50 },
+						{ "field": "active", "op": "eq", "value": true }
+					] }]"#
+				),
+				&mirrored()
 			)
 			.is_err()
 		);

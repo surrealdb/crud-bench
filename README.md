@@ -691,25 +691,60 @@ score a perfect recall against it.
 
 ##### Predicate grammar
 
-A filter is `{ name, field, op, value }`:
+A filter is a named predicate, `{ name, field, op, value }` for one comparison, or
+`{ name, and = [...] }`, `{ name, or = [...] }` or `{ name, not = {...} }` to combine them:
 
 - `name`: labels the leg in the results. Must be unique within a scan; it is not part of the
   ground-truth cache key, so renaming a predicate does not invalidate a computed answer key.
-- `field`: an `integer`, `float`, `string` or `bool` column from the value template. Other column
-  types are rejected — a datetime or decimal filter would need per-engine literal formats and
-  collation rules, and getting either subtly wrong leaves two engines answering different questions.
-- `op`: `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in` or `matches`. The ordering operators require a
-  numeric column; `in` takes a list and is the natural way to dial selectivity on a categorical column.
+- `field`: an `integer`, `float`, `string`, `bool`, `datetime`, `decimal` or `point` column from the
+  value template. Other column types are rejected.
+- `op`: `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, `within_m` or `matches`. The ordering operators
+  require a numeric, datetime or decimal column; `in` takes a list and is the natural way to dial
+  selectivity on a categorical column.
+  `within_m` is the only operator on a `point` column: `value = [lon, lat, radius_m]` matches rows
+  less than `radius_m` metres from `(lon, lat)` along a great circle. `config/spatial.toml` runs it.
   `matches` is a full-text match of one word, of letters and digits, in a string column: a row matches
   when the column holds the word whole, in any case. The scan builds a full-text index on the column
   before its legs (untimed) and drops it after, whatever `filter_index` says, since SurrealDB answers
   `@@` only through one. SurrealDB renders it as `field @@ 'word'`, Postgres as
   `to_tsvector('english', field) @@ plainto_tsquery('english', 'word')`; Redis, which mirrors filter
   columns as tags, skips it. A `corpus:` column with planted words gives each word a known
-  selectivity; `config/vector-fulltext.toml` runs a ladder of them.
-- `value`: a literal, or a list for `in`. Text literals are restricted to letters, digits, space and
-  `_-./+:@` — every engine here quotes strings differently, and a mis-escaped literal does not fail
-  loudly, it silently selects a different set of rows in one engine than in another.
+  selectivity; `config/vector-fulltext.toml` runs a ladder of them. It cannot be combined with
+  `and`, `or` or `not`.
+- `value`: a literal of the column's type, or a list of them for `in`. Text literals are restricted to
+  letters, digits, space and `_-./+:@` — every engine here quotes strings differently, and a
+  mis-escaped literal does not fail loudly, it silently selects a different set of rows in one engine
+  than in another. Datetime and decimal literals name their type, so each engine is sent its own
+  literal for them:
+  - `{ datetime = "2020-01-01T00:00:00Z" }`, or an unquoted TOML datetime: RFC 3339 with an offset,
+    in whole seconds, and in years 1 to 9999 once converted to UTC. SurrealDB gets `d'2020-01-01T00:00:00Z'`, Postgres
+    `TIMESTAMP '2020-01-01 00:00:00'` (the column is a `TIMESTAMP` in UTC), and Redis the epoch
+    seconds, which is how it stores the column.
+  - `{ decimal = "12.5" }`, quoted because a TOML number is an f64 first. SurrealDB gets `12.5dec`,
+    Postgres `12.5`, and Redis `12.5`. At most 15 significant digits and 10 after the point, on a
+    `decimal` or `decimal_enum` column within the same limits: Redis holds a NUMERIC attribute as an
+    f64 and Postgres stores the column as `NUMERIC(38, 10)`, so past them an engine would select
+    different rows than the answer key. A `decimal:a..b` column draws through f64 and is refused.
+- `and` / `or`: a list of predicates, at least one; `not`: one predicate. Children have the same
+  shape without a `name`, and nest to any depth. Every engine gets the predicate fully
+  parenthesised — `(a AND (b OR c))`, `NOT (a)` / `!(a)` in SurrealQL, and `(a (b | c))`, `-(a)` in
+  RediSearch — so no engine's operator precedence decides which rows it selects.
+  [`config/vector-filtered-compound.toml`](config/vector-filtered-compound.toml) runs a ladder of
+  compound, datetime and decimal predicates.
+
+```toml
+filters = [
+    { name = "recent", field = "created_at", op = "gte", value = 2020-01-01T00:00:00Z },
+    { name = "cheap", field = "price", op = "lt", value = { decimal = "100000" } },
+    { name = "published and narrow", and = [
+        { field = "status", op = "eq", value = "published" },
+        { or = [
+            { field = "number", op = "lte", value = 500 },
+            { not = { field = "active", op = "eq", value = true } },
+        ] },
+    ] },
+]
+```
 
 The predicate has to be something crud-bench can evaluate, not an opaque per-dialect string like
 `scan.condition`. That is what makes a filter-aware answer key possible at all: the harness
@@ -763,7 +798,7 @@ it is schema setup, not the index under test.
 
 | engine | what `filter_index` does |
 |---|---|
-| SurrealDB (3.x) | `DEFINE FIELD <col> ON record TYPE <int\|float\|string\|bool>` plus a b-tree index; both removed afterwards |
+| SurrealDB (3.x) | `DEFINE FIELD <col> ON record TYPE <int\|float\|string\|bool\|datetime\|decimal>` plus a b-tree index; both removed afterwards |
 | PostgreSQL | a b-tree index, then `ANALYZE` so the planner can cost it straight after a bulk load |
 | Redis Stack | nothing: filter columns are already `NUMERIC` / `TAG` fields of the vector index, so the two variants measure the same configuration |
 | SurrealDB (2.x) | declined (`-`), like every filtered leg |
