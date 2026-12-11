@@ -154,6 +154,9 @@ jobs:
   build:
     name: Build crud-bench (${{ matrix.name }})
     strategy:
+      # On a push to main each leg writes its own cache entries, so one leg's
+      # failure must not cancel the other leg's upload.
+      fail-fast: false
       matrix:
         include:
           - name: amd64
