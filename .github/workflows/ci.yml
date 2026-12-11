@@ -29,12 +29,13 @@ permissions:
 # Compile jobs (clippy, test, build) compile through .github/actions/kache,
 # which assumes a GitHub OIDC role, so each is granted `id-token: write`. On a
 # push to main every compile job binds the `cache-writer` environment and
-# writes the trusted prefix; every other run takes the reader role.
+# writes the trusted prefix; every other run takes the reader role or none
+# (see the kache action).
 
-# Labels name the Ubuntu release (24.04) rather than `-latest`. kache keys
-# build scripts, proc-macros and C/C++ objects on libc, CRT objects, linker and
-# compiler, so a pull request leg on another release than the writer misses
-# every such entry.
+# Compile job labels name the Ubuntu release (24.04) rather than `-latest`.
+# kache keys build scripts, proc-macros and C/C++ objects on libc, CRT objects,
+# linker and compiler, so a pull request leg on a different release from the
+# writer misses every such entry.
 
 # Compile jobs compile on 4 vCPU, cold whenever the trusted prefix lacks their
 # entries, and a job that times out skips kache's upload, so each timeout is

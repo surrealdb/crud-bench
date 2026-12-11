@@ -146,11 +146,10 @@ inputs:
 
       The default leaves out the runner label, so a leg publishes the
       manifest its pull requests warm from even when they run on another
-      label of the same platform. The
-      branch segment is the base branch, not the running ref, so a pull
-      request or merge queue run warms from the manifest its target
-      published rather than from one under a ref that only exists for the
-      merge.
+      label of the same platform. The branch segment is the base branch,
+      not the running ref, so a pull request or merge queue run warms from
+      the manifest its target published rather than from one under a ref
+      that only exists for the merge.
     required: false
     default: ''
   kache-version:
