@@ -86,11 +86,9 @@ inputs:
       the environment on the same expression: on any other run the role
       refuses the token and the job fails at the credentials step.
 
-      A job that can pass 'true' must run on a GitHub-hosted runner, never on
-      a self-hosted label: this repository is public, the self-hosted pools
-      its labels reach are shared with other repositories' jobs, fork pull
-      requests included, and a process left behind on a node could read the
-      job's OIDC request token or the session exported from it.
+      A job that can pass 'true' must run on a GitHub-hosted runner, which
+      serves one job and is then discarded, so no process from another job
+      can read the job's OIDC request token or the session exported from it.
 
       Binding the environment makes GitHub record a deployment, with
       deployment_status events, for every bound job on every push the policy
@@ -146,13 +144,12 @@ inputs:
       wherever legs of one job compile different features or cross-compile
       different targets on one platform.
 
-      The default leaves out the runner label, so a leg that runs on a
-      GitHub-hosted runner for pushes to main and on a self-hosted one for
-      pull requests publishes the manifest those pull requests warm from. The
-      branch segment is the base branch, not the running ref, so a pull
-      request or merge queue run warms from the manifest its target
-      published rather than from one under a ref that only exists for the
-      merge.
+      The default leaves out the runner label, so a leg publishes the
+      manifest its pull requests warm from even when they run on another
+      label of the same platform. The branch segment is the base branch,
+      not the running ref, so a pull request or merge queue run warms from
+      the manifest its target published rather than from one under a ref
+      that only exists for the merge.
     required: false
     default: ''
   kache-version:
