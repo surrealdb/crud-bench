@@ -74,10 +74,15 @@ fn pgvector_op_for(d: VectorDistance) -> &'static str {
 ///
 /// An `iterative_scan` leg sets the mode and either sets `hnsw.max_scan_tuples`
 /// or resets it to pgvector's default, so a bound from an earlier scan never
-/// leaks into one that did not ask for it. A default leg switches iterative
-/// scans back off only when `was_set` says this session had them on: a
-/// session that never did is already at the default, and leaving it alone
-/// keeps a default run working on a pgvector without the GUC.
+/// leaks into one that did not ask for it. A default leg resets iterative
+/// scans to the server's default only when `was_set` says this session had
+/// them on: a session that never did is already at the default, and leaving
+/// it alone keeps a default run working on a pgvector without the GUC.
+///
+/// It resets rather than sets `off`, because the default moved: pgvector 0.8
+/// starts with iterative scans off, and 1.0 with `strict_order`. Setting `off`
+/// would run a default leg on 1.0 differently after an iterative scan than
+/// before one, under the same label.
 fn iterative_scan_sql(vq: &VectorQuerySpec, was_set: bool) -> Vec<String> {
 	match &vq.iterative_scan {
 		Some(iterative) => vec![
@@ -92,7 +97,7 @@ fn iterative_scan_sql(vq: &VectorQuerySpec, was_set: bool) -> Vec<String> {
 			},
 		],
 		None if was_set => vec![
-			"SET hnsw.iterative_scan = off".to_string(),
+			"RESET hnsw.iterative_scan".to_string(),
 			"RESET hnsw.max_scan_tuples".to_string(),
 			"RESET hnsw.scan_mem_multiplier".to_string(),
 		],
@@ -343,8 +348,8 @@ pub(crate) struct PostgresClient {
 	/// The extensions the server has installed.
 	extensions: Extensions,
 	/// Whether this session has had `hnsw.iterative_scan` set by an
-	/// `iterative_scan` scan, and so must have it switched back off before a
-	/// default one. Tracked rather than reset unconditionally, so a default run
+	/// `iterative_scan` scan, and so must have it reset to the server's
+	/// default before a default one. Tracked rather than reset unconditionally, so a default run
 	/// still works against a pgvector older than 0.8, which has no such GUC.
 	iterative_scan_set: AtomicBool,
 }
@@ -1260,7 +1265,7 @@ mod test {
 		assert_eq!(
 			iterative_scan_sql(&spec(HNSW, "[]"), true),
 			[
-				"SET hnsw.iterative_scan = off",
+				"RESET hnsw.iterative_scan",
 				"RESET hnsw.max_scan_tuples",
 				"RESET hnsw.scan_mem_multiplier"
 			]

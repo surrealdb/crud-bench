@@ -783,9 +783,11 @@ filtered HNSW query from 1.1 s and recall 0.96 to 25 ms and 1.000
 
 Two caveats worth knowing when reading the numbers:
 
-- **pgvector runs with its defaults unless a scan says otherwise.** Without `filter_index` it
-  post-filters its HNSW scan, its documented default (`hnsw.iterative_scan = off`). The
-  `· iterative scan` run turns iterative scans on; see below.
+- **pgvector runs with its defaults unless a scan says otherwise.** Without `filter_index`, the
+  pinned pgvector 0.8.7 post-filters its HNSW scan, its default up to 0.8.x
+  (`hnsw.iterative_scan = off`). pgvector 1.0 turns iterative scans on by default, so a default leg
+  run with `-i` or `-e` against 1.0 measures `strict_order`. The `· iterative scan` run turns
+  iterative scans on in every version; see below.
 - **Redis mirrors filter columns on every write.** They ride in the same `HSET` as the embedding, so
   the cost is marginal, but the create and update phases of a filtered config are not byte-identical
   in work to those of `config/vector.toml`.
@@ -796,7 +798,7 @@ cargo run -r -- -d surrealdb -s 100000 -c 12 -t 24 --config config/vector-filter
 
 ##### Iterative index scans
 
-By default pgvector post-filters an HNSW scan: it reads the first `ef_search` candidates from the
+Up to 0.8.x, pgvector by default post-filters an HNSW scan: it reads the first `ef_search` candidates from the
 index and discards the ones that do not match the predicate, so a narrow filter returns fewer than
 k rows. pgvector 0.8 added iterative index scans, which keep reading the index until enough rows
 pass the filter, up to a bound on the tuples visited. `iterative_scan` on a `vector_query` turns
@@ -820,7 +822,8 @@ least 32 MB, which raises the memory bound as well, so an iterative leg run with
 `--optimised` is not the same configuration.
 
 Both are session settings, so they are applied on every client's connection before each leg, the
-same way as `hnsw.ef_search`, and switched back off before the next scan that does not ask for them.
+same way as `hnsw.ef_search`, and reset to the server's default before the next scan that does not
+ask for them.
 A tuned scan is not pgvector's default, so `config/vector-filtered.toml` runs it as a separate
 `· iterative scan` run beside the default HNSW run, and the setting is named in every leg label
 (`iterative_scan = relaxed_order`) and in the scan's `vector_query` in the JSON results.
