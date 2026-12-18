@@ -177,6 +177,11 @@ tokio-rusqlite = { version = "0.8.0", optional = true, features = ["bundled"] }
 twox-hash = "2.1.4"
 uuid = { version = "1.26.1", features = ["v4", "serde"] }
 
+[dev-dependencies]
+# `#[tokio::test(start_paused = true)]` needs tokio's test clock. Named here
+# rather than left to whichever dependency happens to enable it.
+tokio = { version = "1.53.1", features = ["test-util"] }
+
 [profile.profiling]
 inherits = "release"  # start from the production settings
 debug = true          # keep debug info so symbols show up in flamegraph

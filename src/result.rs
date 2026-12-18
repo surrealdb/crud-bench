@@ -1124,6 +1124,7 @@ impl OperationResult {
 		}
 	}
 	/// Wall-clock duration of the whole phase.
+	#[cfg(test)]
 	pub(crate) fn elapsed(&self) -> Duration {
 		self.elapsed
 	}
