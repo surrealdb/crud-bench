@@ -1250,6 +1250,10 @@ fn haversine_distance_m(lon1_deg: f64, lat1_deg: f64, lon2_deg: f64, lat2_deg: f
 /// Pairs an exact `<@>` statute-mile distance filter with a conservative
 /// spherical-cap bounding box (`<@ box`), so PostgreSQL's planner can drive a
 /// `GiST (point_ops)` bitmap scan when `filter_index = true`.
+///
+/// The pair is wrapped in parentheses of its own, so it renders as one term
+/// like every other comparison: under `or` or `not` the rows it selects never
+/// depend on SQL binding `AND` before `OR`.
 fn postgres_within_meters_sql(field: &str, lon: f64, lat: f64, radius_m: f64) -> String {
 	let miles = radius_m / METERS_PER_STATUTE_MILE;
 	// Pad the angular radius by 0.1% so the bounding box is a strict superset
@@ -1270,8 +1274,8 @@ fn postgres_within_meters_sql(field: &str, lon: f64, lat: f64, radius_m: f64) ->
 		let max_lon = lon + dlon_deg;
 		if min_lon >= -180.0 && max_lon <= 180.0 {
 			return format!(
-				"{field} <@ box '(({min_lon:.6}, {min_lat:.6}), ({max_lon:.6}, {max_lat:.6}))' \
-				 AND ({field} <@> point({lon:?}, {lat:?})) < {miles:.7}"
+				"({field} <@ box '(({min_lon:.6}, {min_lat:.6}), ({max_lon:.6}, {max_lat:.6}))' \
+				 AND ({field} <@> point({lon:?}, {lat:?})) < {miles:.7})"
 			);
 		}
 	}
@@ -2077,9 +2081,9 @@ mod test {
 		assert!(!f.matches(&row(vec![("location", BenchValue::Point(4.8357, 45.7640))])).unwrap());
 		assert_eq!(surreal(&f), "geo::distance(location, (2.3522, 48.8566)) < 50000");
 		let pg = ansi(&f);
-		assert!(pg.starts_with(r#""location" <@ box '"#), "{pg}");
+		assert!(pg.starts_with(r#"("location" <@ box '"#), "{pg}");
 		assert!(
-			pg.ends_with(r#"AND ("location" <@> point(2.3522, 48.8566)) < 31.0685596"#),
+			pg.ends_with(r#"AND ("location" <@> point(2.3522, 48.8566)) < 31.0685596)"#),
 			"{pg}"
 		);
 		assert_eq!(redis(&f), "@f_location:[2.3522 48.8566 50000 m]");
@@ -2105,6 +2109,19 @@ mod test {
 			"(geo::distance(location, (2.3522, 48.8566)) < 50000 AND (!(active = true)))"
 		);
 		assert_eq!(redis(&f), "(@f_location:[2.3522 48.8566 50000 m] -(@f_active:{true}))");
+
+		// In SQL the bounding box and the distance stay one term under `or`
+		// and `not`, rather than relying on `AND` binding before `OR`.
+		let within = r#"{"field":"location","op":"within_m","value":[2.3522,48.8566,50000]}"#;
+		let pg_within = ansi(&filter(&format!(r#"{{"name":"w",{}"#, &within[1..])));
+		let f = filter(&format!(
+			r#"{{"name":"o","or":[{within},{{"field":"active","op":"eq","value":true}}]}}"#
+		));
+		f.validate(&vp).unwrap();
+		assert_eq!(ansi(&f), format!(r#"({pg_within} OR "active" = true)"#));
+		let f = filter(&format!(r#"{{"name":"n","not":{within}}}"#));
+		f.validate(&vp).unwrap();
+		assert_eq!(ansi(&f), format!("(NOT ({pg_within}))"));
 
 		// `within_m` needs a point column, and a point column needs `within_m`.
 		for bad in [
