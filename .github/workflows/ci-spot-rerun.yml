@@ -1,0 +1,239 @@
+# Re-runs the failed jobs of a CI run once when every failure is a spot runner
+# that went away mid-job, so a reclaimed spot instance costs a repeated job
+# instead of a red run. It handles pull-request runs and push runs on main.
+#
+# CI puts every self-hosted job on the `-spot` form of its label on a run's
+# first attempt only, and on the on-demand label of the same size on every
+# later attempt, so the re-run's jobs cannot lose a spot runner again.
+#
+# It considers runs that concluded failed or cancelled. GitHub marks a job whose
+# runner received a shutdown signal as cancelled, and a run containing a
+# cancelled job may conclude cancelled.
+#
+# Each failed or cancelled job of the run's first attempt is classified:
+# - A job that exceeded its `timeout-minutes`, on any runner and whatever its
+#   conclusion, is a genuine failure and never a loss. This is checked before
+#   any loss signal, because a timed-out job also fails with the annotation
+#   "The operation was canceled.".
+# - A job lost its runner when it ran on a spot runner (its runner name contains
+#   `-spot-`) and any of these holds:
+#   - an annotation starts with "The self-hosted runner lost communication
+#     with the server";
+#   - an annotation reads "Process completed with exit code 130.", a step
+#     ended by SIGINT;
+#   - it failed with the annotation "The operation was canceled.";
+#   - its log contains "The runner has received a shutdown signal".
+#   The two middle annotations are how a job's steps end when its spot node
+#   shuts down under it; a job that a person or the concurrency group
+#   cancelled ends cancelled, not failed, and without exit code 130.
+#   The annotations are read first. The log is downloaded once, only for a spot
+#   job they leave undecided, and the step prints the download's HTTP status,
+#   its size and its number of shutdown lines, or GitHub's error; it never
+#   prints the log's content, which holds output of pull-request code. A log
+#   that cannot be read is no evidence of a loss. An annotation list that
+#   cannot be read leaves the run, since a time limit cannot be ruled out.
+#   Any runner loss on a spot node counts, including a kubelet eviction; such a
+#   job fails again on the on-demand re-run, at the cost of one extra job. A
+#   step that prints one of these annotation texts itself and then fails also
+#   counts, at the same cost of one re-run, which the pull request's author can
+#   request anyway.
+# - Any other job that did not succeed, was not skipped and was not cancelled
+#   (failure, timed_out, action_required) is a genuine failure.
+# - Any other cancelled job is ignored. It is usually cancelled because another
+#   job failed; when a person cancelled a run that also lost a spot runner, the
+#   re-run repeats every cancelled job.
+# A genuine failure leaves the run as it is.
+# The failed jobs are re-run only when at least one job lost its runner and no
+# job failed genuinely. GitHub re-runs the jobs that need them with them.
+#
+# Only the first attempt is considered; a later attempt runs on on-demand
+# runners and is not re-run again.
+#
+# A pull-request run is re-run only while its commit is the head of an open
+# pull request, it is the newest pull-request run of CI for that commit, and it
+# is still on its first attempt. CI's concurrency group is per pull request
+# with cancel-in-progress, so re-running a superseded run would cancel the
+# newer one, including a newer run of the same commit (a pull request marked
+# ready for review or reopened). A run from a fork has no pull request attached
+# to its workflow_run event and is never re-run.
+#
+# A push run on main is re-run only while it is the newest push run of CI on
+# main, queued and in-progress runs included, and it is still on its first
+# attempt. CI's concurrency group on main is per run, so a re-run cancels no
+# other run; a newer run covers the same jobs on a later commit, cache writes
+# included, so an older run is left to it.
+#
+# Each condition is checked before the jobs are classified and again as the
+# last call before the request. A run someone has already re-run is left to
+# that attempt. Merge-queue runs are never re-run.
+#
+# Any GitHub API error ends the job with a failure and no re-run.
+#
+# The job reads run, job, log, check-run and pull-request metadata and requests
+# the re-run. It never checks out or executes code from the pull request, and
+# every event field reaches the script through `env`.
+
+name: CI spot re-run
+
+on:
+  # The job checks out nothing and passes event fields only through `env`.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: Re-run spot runner losses
+    if: >-
+      (github.event.workflow_run.event == 'pull_request' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main')) &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      checks: read
+      pull-requests: read
+    steps:
+      - name: Re-run failed jobs lost with their spot runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT}" == pull_request && -z "${PR_NUMBER}" ]]; then
+            echo "Run ${RUN_ID} has no pull request attached; leaving it."
+            exit 0
+          fi
+          if [[ "${EVENT}" == push && "${HEAD_BRANCH}" != main ]]; then
+            echo "Run ${RUN_ID} is a push to ${HEAD_BRANCH}, not main; leaving it."
+            exit 0
+          fi
+
+          # Exits unless the run may still be re-run: for a pull-request run,
+          # the commit is the open pull request's head and no newer CI run
+          # exists for it; for a push run, no newer push run of CI on main
+          # exists; and nobody has started another attempt.
+          require_current() {
+            local pr newest attempt
+            if [[ "${EVENT}" == pull_request ]]; then
+              pr="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.state, .head.sha] | @tsv')"
+              if [[ "${pr}" != "open"$'\t'"${HEAD_SHA}" ]]; then
+                echo "PR #${PR_NUMBER} is closed or has moved past ${HEAD_SHA}; leaving run ${RUN_ID}."
+                exit 0
+              fi
+              newest="$(gh api "repos/${REPOSITORY}/actions/workflows/${WORKFLOW_ID}/runs?head_sha=${HEAD_SHA}&event=pull_request&per_page=1" --jq '.workflow_runs[0].id // empty')"
+              if [[ -z "${newest}" ]]; then
+                echo "No pull-request run of CI is listed for ${HEAD_SHA}; leaving run ${RUN_ID}."
+                exit 0
+              fi
+              if [[ "${newest}" != "${RUN_ID}" ]]; then
+                echo "Run ${newest} supersedes run ${RUN_ID} for ${HEAD_SHA}; leaving run ${RUN_ID}."
+                exit 0
+              fi
+            elif [[ "${EVENT}" == push ]]; then
+              newest="$(gh api "repos/${REPOSITORY}/actions/workflows/${WORKFLOW_ID}/runs?branch=main&event=push&per_page=1" --jq '.workflow_runs[0].id // empty')"
+              if [[ -z "${newest}" ]]; then
+                echo "No push run of CI on main is listed; leaving run ${RUN_ID}."
+                exit 0
+              fi
+              if [[ "${newest}" != "${RUN_ID}" ]]; then
+                echo "Run ${newest} is a newer push run on main than run ${RUN_ID}; leaving run ${RUN_ID}."
+                exit 0
+              fi
+            else
+              echo "Run ${RUN_ID} is a ${EVENT} run; leaving it."
+              exit 0
+            fi
+            attempt="$(gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}" --jq '.run_attempt')"
+            if [[ "${attempt}" != "${RUN_ATTEMPT}" ]]; then
+              echo "Run ${RUN_ID} is already on attempt ${attempt}; leaving it."
+              exit 0
+            fi
+          }
+
+          require_current
+
+          jobs="$(gh api --paginate "repos/${REPOSITORY}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | [.id, .conclusion, ((.runner_name // "") | if . == "" then "none" else . end), .name] | @tsv')"
+
+          log="${RUNNER_TEMP}/job.log"
+
+          # Writes the log of job $1, preceded by the response's status line
+          # and headers, to ${log}. Prints the status line, the size and the
+          # number of shutdown lines, or the status line and GitHub's error;
+          # nothing from the log body is printed. Job logs contain terminal
+          # escape sequences, which `gh api` refuses to write without
+          # `--allow-escape-sequences`; the log is only counted with grep, so
+          # the sequences never reach a terminal.
+          fetch_log() {
+            local job_id="$1" status
+            if gh api -i --allow-escape-sequences "repos/${REPOSITORY}/actions/jobs/${job_id}/logs" >"${log}" 2>"${log}.err"; then
+              status="$(head -n 1 "${log}" | tr -d '\r')"
+              echo "Log of job ${job_id}: ${status}, $(wc -c <"${log}") bytes, $(grep -c 'The runner has received a shutdown signal' "${log}" || true) shutdown line(s)."
+              return 0
+            fi
+            status="$(head -n 1 "${log}" | tr -d '\r')"
+            echo "Log of job ${job_id} not readable: ${status:-no response} $(head -c 300 "${log}.err")"
+            return 1
+          }
+
+          losses=0
+          while IFS=$'\t' read -r job_id conclusion runner name; do
+            [[ -n "${job_id}" ]] || continue
+            messages=""
+            if [[ "${runner}" == *-spot-* || "${conclusion}" == cancelled ]]; then
+              if ! messages="$(gh api --paginate "repos/${REPOSITORY}/check-runs/${job_id}/annotations" --jq '.[].message')"; then
+                echo "Annotations of job '${name}' are not readable, so a time limit cannot be ruled out; leaving run ${RUN_ID}."
+                exit 0
+              fi
+            fi
+            if grep -q 'exceeded the maximum execution time' <<<"${messages}"; then
+              echo "Job '${name}' exceeded its time limit on runner '${runner}'; leaving run ${RUN_ID}."
+              exit 0
+            fi
+
+            lost=false
+            if [[ "${runner}" == *-spot-* ]]; then
+              if grep -q '^The self-hosted runner lost communication with the server' <<<"${messages}"; then
+                lost=true
+              elif grep -qx 'Process completed with exit code 130\.' <<<"${messages}"; then
+                lost=true
+              elif [[ "${conclusion}" == failure ]] \
+                && grep -qx 'The operation was canceled\.' <<<"${messages}"; then
+                lost=true
+              elif fetch_log "${job_id}" \
+                && grep -q 'The runner has received a shutdown signal' "${log}"; then
+                lost=true
+              fi
+            fi
+
+            if [[ "${lost}" == true ]]; then
+              echo "Job '${name}' (${conclusion}) lost its spot runner '${runner}'."
+              losses=$((losses + 1))
+            elif [[ "${conclusion}" != cancelled ]]; then
+              echo "Job '${name}' ended ${conclusion} on runner '${runner}' without losing a spot runner; leaving run ${RUN_ID}."
+              exit 0
+            fi
+          done <<<"${jobs}"
+
+          if (( losses == 0 )); then
+            echo "Run ${RUN_ID} lost no spot runner; leaving it."
+            exit 0
+          fi
+          require_current
+          echo "Run ${RUN_ID} failed only through ${losses} spot runner loss(es); re-running the failed jobs."
+          gh api -X POST "repos/${REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"
