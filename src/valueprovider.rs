@@ -208,6 +208,26 @@ impl ValueProvider {
 		})
 	}
 
+	/// The widest value a top-level decimal column can generate, as
+	/// `(significant digits, scale)`, or `None` when the column is not a
+	/// decimal column with a known bound.
+	///
+	/// A `decimal:a..b` range has none: it draws through f64, so a value can
+	/// carry the seventeen or so digits of an arbitrary double.
+	pub(crate) fn decimal_shape(&self, field: &str) -> Option<(u32, u32)> {
+		let ValueGenerator::Object(fields) = &self.generator else {
+			return None;
+		};
+		match &fields.iter().find(|(name, _)| name == field)?.1 {
+			// `Decimal::new(v, 4)` with `v < 10^10`.
+			ValueGenerator::Decimal => Some((10, 4)),
+			ValueGenerator::DecimalEnum(values) => {
+				values.iter().map(decimal_shape).reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+			}
+			_ => None,
+		}
+	}
+
 	/// The path and content digest of every `vector_file:` generator, in
 	/// template order, or an empty string when the template reads no file.
 	///
@@ -1221,6 +1241,13 @@ where
 		};
 		Ok(r)
 	}
+}
+
+/// The significant digits and the scale of a decimal, ignoring trailing zeros
+/// after the point: `1.50` is `(2, 1)`, `1200` is `(4, 0)`.
+pub(crate) fn decimal_shape(d: &Decimal) -> (u32, u32) {
+	let d = d.normalize();
+	(d.mantissa().unsigned_abs().to_string().len() as u32, d.scale())
 }
 
 /// The schema columns derived from the value template, used to build column

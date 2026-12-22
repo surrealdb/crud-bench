@@ -2,8 +2,10 @@ use crate::Scan;
 use crate::benchmark::NOT_SUPPORTED_ERROR;
 use crate::valueprovider::{ColumnType, Columns};
 use anyhow::{Result, bail};
+use chrono::{DateTime, SecondsFormat, Utc};
 #[cfg(feature = "mongodb")]
 use mongodb::bson::{Document, doc, to_document};
+use rust_decimal::Decimal;
 
 /// Per-database-family helpers for SQL identifier escaping and projection /
 /// scan-clause assembly. Datetime / UUID formatting used to live here, but the
@@ -20,6 +22,24 @@ pub(crate) trait Dialect {
 	/// index on the column.
 	fn full_text_match(field: String, literal: String) -> String {
 		format!("{field} @@ {literal}")
+	}
+
+	/// A datetime literal for a filter predicate: SurrealQL's `d'…'`, which
+	/// compares as a datetime. A bare string would compare as a string, and
+	/// across types, against a datetime column.
+	fn datetime_literal(dt: &DateTime<Utc>) -> String {
+		format!("d'{}'", dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+	}
+
+	/// A decimal literal for a filter predicate: SurrealQL's `dec` suffix. A
+	/// bare `12.5` is a float, which would compare through f64.
+	fn decimal_literal(d: &Decimal) -> String {
+		format!("{d}dec")
+	}
+
+	/// The negation of `expr`, a parenthesised boolean expression.
+	fn negate(expr: String) -> String {
+		format!("!{expr}")
 	}
 }
 
@@ -46,6 +66,21 @@ impl Dialect for AnsiSqlDialect {
 	/// column is built with, so the GIN index serves the match.
 	fn full_text_match(field: String, literal: String) -> String {
 		format!("to_tsvector('english', {field}) @@ plainto_tsquery('english', {literal})")
+	}
+
+	/// The UTC wall-clock time, with no offset: a datetime column is a
+	/// `TIMESTAMP` without time zone, which ignores any offset in its input.
+	fn datetime_literal(dt: &DateTime<Utc>) -> String {
+		format!("TIMESTAMP '{}'", dt.format("%Y-%m-%d %H:%M:%S"))
+	}
+
+	/// A bare decimal literal is already `NUMERIC`, compared exactly.
+	fn decimal_literal(d: &Decimal) -> String {
+		d.to_string()
+	}
+
+	fn negate(expr: String) -> String {
+		format!("NOT {expr}")
 	}
 }
 
