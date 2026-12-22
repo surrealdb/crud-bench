@@ -669,6 +669,19 @@ fn generate_scan_percentile_table_html(rows: &[(String, &OperationResult)]) -> S
 <tbody>"#,
 	);
 	for (name, r) in rows {
+		let esc = html_escape(name);
+		// A leg that failed every query has a row, so it does not vanish from
+		// the report like a skipped one, but no latency to show in it.
+		if !r.has_latency() {
+			let mut row = format!(r#"<tr><td class="scan-name" title="{esc}">{esc}</td>"#);
+			row.push_str(&format!(r#"<td class="num">{:.2}</td>"#, r.ops()));
+			for _ in 0..10 {
+				row.push_str(r#"<td class="num">-</td>"#);
+			}
+			row.push_str("</tr>");
+			out.push_str(&row);
+			continue;
+		}
 		let vals = [
 			r.min() as f64,
 			r.q01() as f64,
@@ -682,7 +695,6 @@ fn generate_scan_percentile_table_html(rows: &[(String, &OperationResult)]) -> S
 		let spark = percentile_sparkline_svg(&vals);
 		let mini = percentile_mini_distribution_svg(&vals);
 		let dist_title = scan_distribution_title_attr(r);
-		let esc = html_escape(name);
 		let mut row = format!(r#"<tr><td class="scan-name" title="{esc}">{esc}</td>"#);
 		row.push_str(&format!(r#"<td class="num">{:.2}</td>"#, r.ops()));
 		for v in &vals {
@@ -697,7 +709,11 @@ fn generate_scan_percentile_table_html(rows: &[(String, &OperationResult)]) -> S
 }
 
 fn generate_chart_scripts(result: &BenchmarkResult) -> String {
-	let scan_rows = scan_chart_rows(result);
+	// The charts plot latency, so a leg that recorded none has nothing to draw;
+	// its zeros would be the fastest box in the report. The percentile table
+	// still lists it.
+	let scan_rows: Vec<_> =
+		scan_chart_rows(result).into_iter().filter(|(_, r)| r.has_latency()).collect();
 	let scan_n = scan_rows.len();
 	let scan_chart_height_bar = scan_chart_bar_height(scan_n);
 	let scan_boxplot_data = scan_boxplot_json(&scan_rows);
@@ -1528,16 +1544,27 @@ fn get_disk_reads(result: &BenchmarkResult) -> String {
 	format!("[{}]", data.join(", "))
 }
 
+/// Scan rows for the report: every leg that ran, skipped ones aside.
 fn scan_chart_rows(result: &BenchmarkResult) -> Vec<(String, &OperationResult)> {
 	let mut v = Vec::new();
 	for scan in &result.scans {
 		for run in &scan.runs {
 			if let Some(ref r) = run.result {
-				v.push((run.chart_label(scan.name.as_str()), r));
+				v.push((scan_row_label(run.chart_label(scan.name.as_str()), r), r));
 			}
 		}
 	}
 	v
+}
+
+/// A scan row's label, with the share of queries that failed for a vector leg
+/// that failed any. Its latency covers only the queries that were answered, so
+/// unlabelled it would read as a clean leg.
+fn scan_row_label(label: String, r: &OperationResult) -> String {
+	match r.query_failures().filter(|f| f.failed > 0) {
+		Some(f) => format!("{label} ({} failed)", f.rate_display()),
+		None => label,
+	}
 }
 
 fn scan_chart_bar_height(row_count: usize) -> u32 {
@@ -1643,4 +1670,53 @@ fn get_batch_percentile_series(result: &BenchmarkResult) -> String {
 	}
 
 	format!("[{}]", series.join(", "))
+}
+
+#[cfg(test)]
+mod test {
+	use super::{generate_scan_percentile_table_html, scan_row_label};
+	use crate::result::{OperationMetric, OperationResult, QueryFailures};
+	use hdrhistogram::Histogram;
+
+	fn vector_result(failed: u32, answered: u32) -> OperationResult {
+		let mut histogram = Histogram::<u64>::new(3).unwrap();
+		for _ in 0..answered {
+			histogram.record(2_000).unwrap();
+		}
+		let succeeded = histogram.len();
+		OperationResult::new(OperationMetric::new(None), histogram)
+			.with_query_failures(Some(QueryFailures::new(failed, succeeded)))
+	}
+
+	/// A leg that failed some queries carries its rate in its label; a clean
+	/// one and a non-vector one do not.
+	#[tokio::test]
+	async fn a_failing_leg_is_labelled_with_its_rate() {
+		let label = || "knn - reads - indexed".to_string();
+		assert_eq!(
+			scan_row_label(label(), &vector_result(1, 3)),
+			"knn - reads - indexed (25.00% failed)"
+		);
+		assert_eq!(scan_row_label(label(), &vector_result(0, 3)), label());
+		let other = OperationResult::new(OperationMetric::new(None), Histogram::new(3).unwrap());
+		assert_eq!(scan_row_label(label(), &other), label());
+	}
+
+	/// A leg that failed every query keeps its row in the report's table, so it
+	/// does not vanish like a skipped leg, with `-` where latency would be.
+	#[tokio::test]
+	async fn a_leg_with_no_latency_keeps_its_row() {
+		let all = vector_result(4, 0);
+		let some = vector_result(1, 3);
+		let html = generate_scan_percentile_table_html(&[
+			(scan_row_label("all".to_string(), &all), &all),
+			(scan_row_label("some".to_string(), &some), &some),
+		]);
+		let rows: Vec<&str> = html.split("<tr>").skip(2).collect();
+		assert_eq!(rows.len(), 2);
+		assert!(rows[0].contains("all (100.00% failed)"), "{}", rows[0]);
+		assert_eq!(rows[0].matches(r#"<td class="num">-</td>"#).count(), 10);
+		assert!(rows[1].contains("some (25.00% failed)"), "{}", rows[1]);
+		assert!(!rows[1].contains(r#"<td class="num">-</td>"#), "{}", rows[1]);
+	}
 }

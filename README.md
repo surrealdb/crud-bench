@@ -504,6 +504,12 @@ Engines without vector support skip these runs rather than failing, so a mixed r
 them rather than aborting. A leg whose strategy needs an index it cannot build is skipped the same
 way.
 
+A query the engine accepts and then fails to answer is not a skip. SurrealDB's DiskANN index fails a
+share of its searches on some builds. The leg runs on, and the `Failed` column reports the share that
+failed (`Failed_queries` and `Failure_rate` in the CSV, `query_failures` in the JSON). Latency and
+recall cover only the queries that were answered, so read them together with that column. A leg
+that failed every query shows `-` for latency. Any other error still stops the run.
+
 #### Vector data
 
 Use `vector:<dim>:clustered:<n>` rather than `vector:<dim>` for anything whose recall you intend to
