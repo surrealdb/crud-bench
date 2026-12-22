@@ -663,6 +663,30 @@ fn collect_vector_filter_fields(scans: &[Scan], columns: &Columns) -> Result<Vec
 				scan.name
 			);
 		}
+		if let Some(iterative) = &vq.iterative_scan {
+			if !matches!(vq.index_strategy, VectorIndexStrategy::Hnsw { .. }) {
+				bail!(
+					"scan `{}`: `iterative_scan` is an HNSW search setting, but the scan's \
+					 `index_strategy` is not HNSW",
+					scan.name
+				);
+			}
+			// pgvector's GUC is a signed 32-bit integer; a value outside it
+			// would fail at the first leg rather than here.
+			if iterative.max_scan_tuples.is_some_and(|n| n == 0 || n > i32::MAX as u32) {
+				bail!(
+					"scan `{}`: `iterative_scan.max_scan_tuples` must be between 1 and {}",
+					scan.name,
+					i32::MAX
+				);
+			}
+			if iterative.scan_mem_multiplier.is_some_and(|m| !(1.0..=1000.0).contains(&m)) {
+				bail!(
+					"scan `{}`: `iterative_scan.scan_mem_multiplier` must be between 1 and 1000",
+					scan.name
+				);
+			}
+		}
 		for (i, filter) in vq.filters.iter().enumerate() {
 			filter.validate(columns).map_err(|e| anyhow::anyhow!("scan `{}`: {e}", scan.name))?;
 			// A duplicate name makes two legs indistinguishable in the results
@@ -897,6 +921,64 @@ impl VectorIndexStrategy {
 	}
 }
 
+/// pgvector's iterative index scan (`hnsw.iterative_scan`, pgvector 0.8 and
+/// later), for a vector scan's `iterative_scan`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IterativeScan {
+	/// Whether results may come back slightly out of distance order.
+	pub(crate) mode: IterativeScanMode,
+	/// Upper bound on the index tuples one query visits
+	/// (`hnsw.max_scan_tuples`). Unset keeps pgvector's default of 20000.
+	///
+	/// Not the only bound: pgvector also ends the scan once its memory passes
+	/// `work_mem` × `scan_mem_multiplier`, at roughly 200 to 250 bytes a
+	/// visited tuple, so at the default 4 MB `work_mem` a bound much above
+	/// 20000 is never reached unless `scan_mem_multiplier` is raised with it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) max_scan_tuples: Option<u32>,
+	/// The scan's memory budget as a multiple of `work_mem`
+	/// (`hnsw.scan_mem_multiplier`, 1 to 1000). Unset keeps pgvector's
+	/// default of 1.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) scan_mem_multiplier: Option<f64>,
+}
+
+impl IterativeScan {
+	/// How a leg run with this setting is labelled: the mode, and each bound
+	/// the config set, so a tuned bound is never read as pgvector's default.
+	pub(crate) fn label(&self) -> String {
+		let mut parts = vec![format!("iterative_scan = {}", self.mode.as_str())];
+		if let Some(n) = self.max_scan_tuples {
+			parts.push(format!("max_scan_tuples = {n}"));
+		}
+		if let Some(m) = self.scan_mem_multiplier {
+			parts.push(format!("scan_mem_multiplier = {m}"));
+		}
+		parts.join(", ")
+	}
+}
+
+/// The `hnsw.iterative_scan` values that turn iterative scans on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IterativeScanMode {
+	/// Results may be slightly out of order; the cheaper of the two.
+	RelaxedOrder,
+	/// Results are returned in exact distance order.
+	StrictOrder,
+}
+
+impl IterativeScanMode {
+	/// The value as pgvector and the config spell it.
+	pub(crate) fn as_str(self) -> &'static str {
+		match self {
+			IterativeScanMode::RelaxedOrder => "relaxed_order",
+			IterativeScanMode::StrictOrder => "strict_order",
+		}
+	}
+}
+
 /// Query-vector source: vectors generated from `seed` using the schema's own
 /// vector generator, so they follow the corpus distribution but are never
 /// inserted. Keeping them out of the corpus means no query is its own nearest
@@ -979,6 +1061,19 @@ pub(crate) struct VectorQuerySpec {
 	/// Requires at least one filter.
 	#[serde(default)]
 	pub(crate) filter_index: bool,
+	/// Run pgvector's HNSW scan iteratively: keep reading the index until
+	/// enough rows pass the filter, instead of filtering the first `ef_search`
+	/// candidates and returning whatever survives.
+	///
+	/// A tuned configuration rather than pgvector's default, so it is meant to
+	/// run as a second scan beside the default one, and it is named in every
+	/// leg label and in the result's `vector_query` so the two are never read
+	/// as the same thing. Engines with no such setting skip the scan rather
+	/// than run their default under its label.
+	///
+	/// Requires an HNSW strategy.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) iterative_scan: Option<IterativeScan>,
 	/// Relative tolerance when deciding whether a returned neighbour counts as
 	/// correct: a hit is accepted when its true distance is within this
 	/// fraction of the k-th true distance.
@@ -1612,6 +1707,54 @@ mod test {
 		let columns = ValueProvider::new(FILTER_TEMPLATE).unwrap().columns();
 		let err = collect_vector_filter_fields(&scans, &columns).unwrap_err().to_string();
 		assert!(err.contains("filter_index") && err.contains("no `filters`"), "{err}");
+	}
+
+	/// Validate one vector scan carrying `iterative_scan`, over `strategy`.
+	fn iterative_scan(strategy: &str, iterative: &str) -> Result<()> {
+		let json = format!(
+			r#"[{{ "id": "v", "name": "v", "iterations": 1,
+			   "vector_query": {{ "field": "e", "top_k": 10, "distance": "cosine",
+			   "index_strategy": {strategy}, "iterative_scan": {iterative} }} }}]"#
+		);
+		let scans = expand_scan_specs(serde_json::from_str(&json)?)?;
+		let columns = ValueProvider::new(FILTER_TEMPLATE)?.columns();
+		collect_vector_filter_fields(&scans, &columns).map(|_| ())
+	}
+
+	/// Iterative scans are an HNSW search setting: on any other strategy the
+	/// variant would run the default under a tuned label.
+	#[test]
+	fn an_iterative_scan_needs_hnsw_and_a_usable_bound() {
+		const HNSW: &str =
+			r#"{ "kind": "hnsw", "m": 16, "ef_construction": 200, "ef_search": 64 }"#;
+		iterative_scan(HNSW, r#"{ "mode": "relaxed_order" }"#).unwrap();
+		iterative_scan(HNSW, r#"{ "mode": "strict_order", "max_scan_tuples": 40000 }"#).unwrap();
+		let err = iterative_scan(r#"{ "kind": "bruteforce" }"#, r#"{ "mode": "relaxed_order" }"#)
+			.unwrap_err()
+			.to_string();
+		assert!(err.contains("iterative_scan") && err.contains("not HNSW"), "{err}");
+		let err = iterative_scan(HNSW, r#"{ "mode": "relaxed_order", "max_scan_tuples": 0 }"#)
+			.unwrap_err()
+			.to_string();
+		assert!(err.contains("max_scan_tuples"), "{err}");
+		let err =
+			iterative_scan(HNSW, r#"{ "mode": "relaxed_order", "max_scan_tuples": 2147483648 }"#)
+				.unwrap_err()
+				.to_string();
+		assert!(err.contains("max_scan_tuples"), "{err}");
+		// pgvector accepts a memory multiplier from 1 to 1000.
+		iterative_scan(HNSW, r#"{ "mode": "relaxed_order", "scan_mem_multiplier": 2.5 }"#).unwrap();
+		for bad in ["0.5", "1001"] {
+			let err = iterative_scan(
+				HNSW,
+				&format!(r#"{{ "mode": "relaxed_order", "scan_mem_multiplier": {bad} }}"#),
+			)
+			.unwrap_err()
+			.to_string();
+			assert!(err.contains("scan_mem_multiplier"), "{err}");
+		}
+		// A misspelt mode is a parse error, not a silent default.
+		assert!(iterative_scan(HNSW, r#"{ "mode": "relaxed" }"#).is_err());
 	}
 
 	/// A run that a vector file cannot hold, or a KNN scan on a field that is

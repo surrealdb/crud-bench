@@ -358,6 +358,25 @@ pub(crate) trait BenchmarkClient: Sync + Send + 'static {
 		async { Ok(()) }
 	}
 
+	/// Whether this engine can run a vector scan configured as `vq` at all.
+	///
+	/// Asked once per scan, before the vector index is built, so a scan this
+	/// engine cannot serve is skipped without paying for the build. The
+	/// default declines engine-specific tuning — an `iterative_scan` variant —
+	/// since running the engine's default under that variant's label would
+	/// report a tuned number that was never tuned.
+	///
+	/// It may ask the server, since whether a setting exists can depend on the
+	/// version running: the answer has to be a skip, not an error at the first
+	/// leg that discards the whole benchmark.
+	fn supports_vector_query(
+		&self,
+		vq: &VectorQuerySpec,
+	) -> impl Future<Output = Result<bool>> + Send {
+		let supported = vq.iterative_scan.is_none();
+		async move { Ok(supported) }
+	}
+
 	/// Apply a scan's search-time parameters to this client, before its leg runs.
 	///
 	/// Engines whose search budget travels in the query itself read it from the
